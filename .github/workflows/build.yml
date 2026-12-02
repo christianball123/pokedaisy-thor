@@ -50,7 +50,7 @@ jobs:
           tag="$WANT"
           [ -n "$tag" ] || tag=$(git ls-remote --tags "$UPSTREAM" | python3 scripts/newest_tag.py)
           # The Thor build's own number: upstream's, plus the patch's revision so a fix to the patch ships too.
-          rev=$(git log -1 --format=%h -- patches appimage scripts)
+          rev=$(git log -1 --format=%h -- patches appimage scripts .github)
           version="${tag}-thor.${rev}"
           echo "Upstream $tag -> $version"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
