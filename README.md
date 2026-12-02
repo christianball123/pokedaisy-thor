@@ -1,0 +1,35 @@
+# PokeDaisy for the AYN Thor (ArmadaOS)
+
+Automatic arm64 AppImage builds of [PokeDaisy](https://gitlab.com/pokedaisy/pokedaisy) for ArmadaOS on the AYN Thor.
+
+## What's added
+
+- **Both screens, in Game Mode too.** GB / GBC / GBA: the game is on the top screen and the companion is live on the
+  bottom screen, worked by touch. DS: the top screen is on the top display and the touch screen is on the bottom one.
+  In Game Mode it reaches the bottom screen through ArmadaOS's `armada-run-bottom`.
+- **Max clocks** while a game runs (`./PokeDaisy-aarch64.AppImage --setup-clocks` once, to allow it without a password).
+- **Android saves**: `Game.sav` copied from the Android app is picked up and renamed on its own.
+- **Updates itself**: each start checks this repo's releases and installs a newer build in place
+  (same file name, so Steam shortcuts keep working). `POKEDAISY_NO_UPDATE=1` skips the check.
+
+## How the builds happen
+
+`.github/workflows/build.yml` checks PokeDaisy every 6 hours. For a release this repo hasn't built yet (betas
+included; set `CHANNEL: stable` for releases only), it:
+
+1. gets that release's source from GitLab,
+2. merges our changes in (`scripts/apply_patch.sh`: a three-way merge of `patches/thor.patch`, made against the
+   version in `patches/BASE`, so it still fits when upstream changes the code around it),
+3. builds everything natively on GitHub's arm64 runner (`scripts/build.sh`),
+4. starts the AppImage on a GBA and a DS test cartridge (`scripts/smoke_test.sh`),
+5. publishes it as a release here.
+
+If the patch no longer fits a new PokeDaisy version, or the test fails, nothing is published, and the Thor keeps
+the last good build. The run shows which file the patch doesn't fit.
+
+Run it by hand: Actions → *Build PokeDaisy for the AYN Thor* → *Run workflow* (optionally with a tag).
+
+## Files
+
+- `~/PokeDaisy/roms`, `saves`, `states`, `launch.log` on the Thor.
+- `launch.log` lines starting `[AppRun] update:` show what the updater did.

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PokeDaisy
+Comment=GB/GBC/GBA/DS emulator with a live Pokemon companion
+Exec=AppRun %f
+Icon=pokedaisy
+Categories=Game;Emulator;
+Terminal=false

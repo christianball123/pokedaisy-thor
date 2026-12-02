@@ -1,0 +1,103 @@
+name: Build PokeDaisy for the AYN Thor
+
+# Checks PokeDaisy (gitlab.com/pokedaisy/pokedaisy) every 6 hours. When it has a release this repo hasn't built
+# yet (betas included, see CHANNEL), it applies patches/thor.patch (dual screen in Game Mode, live companion on
+# the bottom screen, Android save names), builds a native arm64 AppImage, starts it on test cartridges, and
+# publishes it here. The AppImage updates itself from these releases each time it starts.
+# If the patch no longer applies or the test fails, nothing is published: the Thor keeps the last good build.
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Build this PokeDaisy tag (e.g. v1.7.0-beta.2) instead of the newest'
+        type: string
+        default: ''
+      force:
+        description: 'Rebuild even if this version was already built'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://gitlab.com/pokedaisy/pokedaisy.git
+  CHANNEL: beta          # beta: newest beta or release; stable: releases only
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$WANT"
+          [ -n "$tag" ] || tag=$(git ls-remote --tags "$UPSTREAM" | python3 scripts/newest_tag.py)
+          # The Thor build's own number: upstream's, plus the patch's revision so a fix to the patch ships too.
+          rev=$(git log -1 --format=%h -- patches appimage scripts)
+          version="${tag}-thor.${rev}"
+          echo "Upstream $tag -> $version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.force }}" = "true" ] || ! gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Already built $version."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+
+      - name: Get PokeDaisy ${{ needs.check.outputs.tag }}
+        run: |
+          git clone --depth 1 --branch "${{ needs.check.outputs.tag }}" --recurse-submodules --shallow-submodules "$UPSTREAM" src
+
+      - name: Apply the Thor patch
+        run: kit/scripts/apply_patch.sh src "$UPSTREAM"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake ninja-build pkg-config python3 zlib1g-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols libegl-dev libgles-dev libdrm-dev libgbm-dev \
+            libpulse-dev libasound2-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libdecor-0-dev
+
+      - name: Build the AppImage
+        run: kit/scripts/build.sh src "${{ needs.check.outputs.version }}" dist
+
+      - name: Start it on test cartridges
+        run: kit/scripts/smoke_test.sh src dist/PokeDaisy-aarch64.AppImage
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${{ needs.check.outputs.version }}"
+          gh release delete "$v" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$v" dist/PokeDaisy-aarch64.AppImage --repo "$GITHUB_REPOSITORY" \
+            --title "PokeDaisy ${{ needs.check.outputs.tag }} for the AYN Thor" \
+            --notes "PokeDaisy ${{ needs.check.outputs.tag }} (from gitlab.com/pokedaisy/pokedaisy) built for ArmadaOS on the AYN Thor, with dual screen in Game Mode, the live companion on the bottom screen, max clocks and Android save names. The AppImage updates itself from these releases when it starts (POKEDAISY_NO_UPDATE=1 to skip)."

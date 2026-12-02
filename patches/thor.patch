@@ -1,0 +1,1268 @@
+diff --git a/libretro/pd_libretro.c b/libretro/pd_libretro.c
+index 87f988e..63cef82 100644
+--- a/libretro/pd_libretro.c
++++ b/libretro/pd_libretro.c
+@@ -242,6 +242,27 @@ RETRO_API size_t retro_serialize_size(void);
+ RETRO_API bool retro_serialize(void *data, size_t size);
+ RETRO_API bool retro_unserialize(const void *data, size_t size);
+ RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info);
++
++/* ---- two screens (pokedaisy_dual = enabled; the AYN Thor): as the Android app, the game on the top screen and the
++ * companion always on the bottom one, live, worked by touch, while the buttons stay with the game. The frame handed
++ * over is both stacked: the game's canvas (CW x CH) at the top left and the companion's (UIW x UIH, sized for
++ * pokedaisy_bottom_panel) under it; pokedaisy_dual_layout tells the frontend where to cut. The companion button gives
++ * the buttons to the companion (the game keeps running) and back. */
++static bool dualMode;
++static int UIW = 320, UIH = 240;
++static uint32_t *uiCvs;
++static uint16_t *dualOut;
++static struct pd_canvas uiCanvas;
++static bool uiTouchDown, uiTouchWas, uiDrawn;
++static int uiTouchX, uiTouchY;
++#define DUAL_W(gw) ((gw) > UIW ? (gw) : UIW)
++#define DUAL_H(gh) ((gh) + UIH)
++RETRO_API void pokedaisy_dual_layout(int *gw, int *gh, int *uw, int *uh) {
++  *gw = dualMode ? CW : 0;
++  *gh = dualMode ? CH : 0;
++  *uw = dualMode ? UIW : 0;
++  *uh = dualMode ? UIH : 0;
++}
+ static void notice(const char *s) {
+   snprintf(message, sizeof message, "%s", s);
+   messageFrames = 90;
+@@ -649,7 +670,22 @@ static void present(void) {
+   if (!direct565)
+     for (size_t i = 0; i < (size_t)CW * CH; i++)
+       out565[i] = to565(cvs[i]);
+-  realVideo(out565, (unsigned)CW, (unsigned)CH, (size_t)CW * 2);
++  if (dualMode && dualOut && uiCvs) {
++    const int W = DUAL_W(CW), H = DUAL_H(CH);
++    for (int y = 0; y < CH; y++) {
++      memcpy(dualOut + (size_t)y * W, out565 + (size_t)y * CW, (size_t)CW * 2);
++      memset(dualOut + (size_t)y * W + CW, 0, (size_t)(W - CW) * 2);
++    }
++    for (int y = 0; y < UIH; y++) {
++      uint16_t *d = dualOut + (size_t)(CH + y) * W;
++      const uint32_t *u = uiCvs + (size_t)y * UIW;
++      for (int x = 0; x < UIW; x++)
++        d[x] = to565(u[x]);
++      memset(d + UIW, 0, (size_t)(W - UIW) * 2);
++    }
++    realVideo(dualOut, (unsigned)W, (unsigned)H, (size_t)W * 2);
++  } else
++    realVideo(out565, (unsigned)CW, (unsigned)CH, (size_t)CW * 2);
+   direct565 = false;
+   repeatedFrame = false;
+ }
+@@ -1406,6 +1442,17 @@ static void choose_canvas(void) {
+     CWMAX = CANVAS_MAX_W;
+     CHMAX = CANVAS_MAX_H;
+   }
++  v = pd_option("pokedaisy_dual");
++  dualMode = v && !strcmp(v, "enabled");
++  UIW = 320, UIH = 240;
++  int bw = 0, bh = 0;
++  v = pd_option("pokedaisy_bottom_panel");
++  if (dualMode && v && sscanf(v, "%dx%d", &bw, &bh) == 2 && bw >= 320 && bh >= 240) {
++    // The companion at the largest whole scale of 320x240 the bottom screen holds, filling it.
++    int s = bw / 320 < bh / 240 ? bw / 320 : bh / 240;
++    UIW = bw / s > CANVAS_MAX_W ? CANVAS_MAX_W : bw / s;
++    UIH = bh / s > CANVAS_MAX_H ? CANVAS_MAX_H : bh / s;
++  }
+ }
+ 
+ /* Keep GBA Quick Menu on the selected gameplay canvas. Companion has its own layout. */
+@@ -1413,6 +1460,8 @@ static void choose_canvas(void) {
+  * on a window that holds it at 2x or more. Smaller screens keep the companion filling the canvas. */
+ static bool companion_window(void) {
+   compW = compH = 0;
++  if (dualMode) // two screens: the companion lives on the bottom one
++    return false;
+   if (!companionHost || !compPx || !compInner || panelW <= 0 || panelH <= 0)
+     return false;
+   int w = 0, h = 0;
+@@ -1424,7 +1473,7 @@ static bool companion_window(void) {
+ }
+ 
+ static int want_canvas(void) {
+-  if ((companion && !companion_window()) || (quickOpen && !PD_BE_IS_GBA()))
++  if ((companion && !dualMode && !companion_window()) || (quickOpen && !PD_BE_IS_GBA()))
+     return CANVAS_MENU;
+   if (settings.aspect == PD_ASPECT_ORIGINAL)
+     return PD_BE_IS_GBA() ? CANVAS_EXPAND : CANVAS_ZOOM;
+@@ -1501,7 +1550,7 @@ static void zoom_host_update(void) {
+ static void canvas_update(bool notify) {
+   int w = menuW, h = menuH, scale = 1;
+   unsigned fw = gameW ? gameW : (unsigned)baseGW, fh = gameH ? gameH : (unsigned)baseGH;
+-  if (PD_BE_IS_GBA() && !companion && settings.aspect == PD_ASPECT_ORIGINAL && fw && fh) {
++  if (PD_BE_IS_GBA() && (!companion || dualMode) && settings.aspect == PD_ASPECT_ORIGINAL && fw && fh) {
+     w = (int)fw;
+     h = (int)fh;
+   } else if (panelW) {
+@@ -1519,7 +1568,7 @@ static void canvas_update(bool notify) {
+     int s2 = panelW / (2 * w) < panelH / (2 * h) ? panelW / (2 * w) : panelH / (2 * h);
+     shrinks = 2 * s2 < s1;
+   }
+-  if (PD_BE_IS_GBA() && !companion && quickOpen && !shrinks && (w < 320 || h < 240) && w <= CWMAX / 2 && h <= CHMAX / 2) {
++  if (PD_BE_IS_GBA() && (!companion || dualMode) && quickOpen && !shrinks && (w < 320 || h < 240) && w <= CWMAX / 2 && h <= CHMAX / 2) {
+     scale = 2;
+     w *= scale;
+     h *= scale;
+@@ -1533,7 +1582,11 @@ static void canvas_update(bool notify) {
+   if (cvs)
+     pd_canvas_init(&canvas, CW, CH, cvs);
+   hudDrawnKey = 0;
+-  if (notify && realEnv) {
++  if (notify && realEnv && dualMode) {
++    struct retro_game_geometry g = {(unsigned)DUAL_W(CW), (unsigned)DUAL_H(CH), (unsigned)DUAL_W(CWMAX),
++                                    (unsigned)DUAL_H(CHMAX), (float)DUAL_W(CW) / (float)DUAL_H(CH)};
++    realEnv(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
++  } else if (notify && realEnv) {
+     struct retro_game_geometry g = {(unsigned)CW, (unsigned)CH, (unsigned)CWMAX, (unsigned)CHMAX, (float)CW / (float)CH};
+     realEnv(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
+   }
+@@ -1626,6 +1679,13 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info) {
+   info->geometry.max_width = (unsigned)CWMAX;
+   info->geometry.max_height = (unsigned)CHMAX;
+   info->geometry.aspect_ratio = (float)CW / (float)CH;
++  if (dualMode) {
++    info->geometry.base_width = (unsigned)DUAL_W(CW);
++    info->geometry.base_height = (unsigned)DUAL_H(CH);
++    info->geometry.max_width = (unsigned)DUAL_W(CWMAX);
++    info->geometry.max_height = (unsigned)DUAL_H(CHMAX);
++    info->geometry.aspect_ratio = (float)DUAL_W(CW) / (float)DUAL_H(CH);
++  }
+ }
+ 
+ RETRO_API bool retro_load_game(const struct retro_game_info *g) {
+@@ -1672,6 +1732,14 @@ RETRO_API bool retro_load_game(const struct retro_game_info *g) {
+   if (!cvs || !out565)
+     return false;
+   pd_canvas_init(&canvas, CW, CH, cvs);
++  if (dualMode) {
++    uiCvs = calloc((size_t)UIW * UIH, sizeof *uiCvs);
++    dualOut = calloc((size_t)DUAL_W(CWMAX) * DUAL_H(CHMAX), sizeof *dualOut);
++    if (!uiCvs || !dualOut)
++      return false;
++    pd_canvas_init(&uiCanvas, UIW, UIH, uiCvs);
++    uiDrawn = false;
++  }
+   uint32_t crc = 0;
+   PD_BE_CRC32(&crc);
+   const unsigned char *rom = PD_BE_ROM();
+@@ -1945,6 +2013,10 @@ RETRO_API void retro_unload_game(void) {
+   webW = webH = 0;
+   webWasDown = false;
+   free(out565);
++  free(uiCvs);
++  free(dualOut);
++  uiCvs = NULL;
++  dualOut = NULL;
+   free(hudPixels);
+   free(ovPixels);
+   free(ovScratch);
+@@ -2028,6 +2100,35 @@ static int quick_width(void) { int w, h; quick_size(&w, &h); return w; }
+ static int quick_height(void) { int w, h; quick_size(&w, &h); return h; }
+ 
+ static void touch_poll(void) {
++  if (dualMode) {
++    // The stacked frame: a touch under the game's canvas is on the companion, one on it is the game's (the HUD).
++    touchWas = touchDown;
++    uiTouchWas = uiTouchDown;
++    const bool pressed = realInput && realInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
++    const int W = DUAL_W(CW), H = DUAL_H(CH);
++    int fx = 0, fy = 0;
++    if (pressed) {
++      fx = (int)((realInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X) + 0x7fff) * (long)W / 0xfffe);
++      fy = (int)((realInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y) + 0x7fff) * (long)H / 0xfffe);
++    }
++    // A finger stays with the screen it went down on.
++    const bool onUi = uiTouchWas ? true : touchWas ? false : fy >= CH;
++    uiTouchDown = pressed && onUi;
++    touchDown = pressed && !onUi;
++    if (uiTouchDown) {
++      uiTouchX = fx < 0 ? 0 : fx >= UIW ? UIW - 1 : fx;
++      uiTouchY = fy - CH < 0 ? 0 : fy - CH >= UIH ? UIH - 1 : fy - CH;
++    }
++    if (touchDown) {
++      touchX = fx < 0 ? 0 : fx >= CW ? CW - 1 : fx;
++      touchY = fy < 0 ? 0 : fy >= CH ? CH - 1 : fy;
++      if (!touchWas) {
++        touchX0 = touchX;
++        touchY0 = touchY;
++      }
++    }
++    return;
++  }
+   touchWas = touchDown;
+   touchDown = realInput && realInput(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
+   if (!touchDown)
+@@ -2117,6 +2218,46 @@ static void hud_field_tick(void) {
+   hudFieldFrames = field ? hudFieldFrames + 1 : 0;
+ }
+ 
++/* Two screens: the companion into its own canvas (the bottom screen), as it's drawn over the game on one screen. */
++static void dual_draw_companion(void) {
++  const struct pd_canvas gameCanvas = canvas;
++  canvas = uiCanvas; // focus_draw and the map cursor draw on `canvas`
++  pd_ui_update(&ui, &snap);
++  const bool statesOpen = ui.tab == PD_TAB_STATES || ui.overlay == PD_OVERLAY_CONFIRM_SAVE ||
++                          ui.overlay == PD_OVERLAY_CONFIRM_LOAD;
++  if (host.hasStates && statesOpen && (!stateTabWas || frames % 30 == 0))
++    state_refresh();
++  stateTabWas = statesOpen;
++  ui.focusId = focusId;
++  host.ffOn = false;
++  host.hasState = false;
++  host.flightReady = freeFlight && fly_flyer(&snap) >= 0;
++  host.flying = freeFlight && pk_flight_state() != PK_FLIGHT_IDLE;
++  memset(uiCvs, 0, (size_t)UIW * UIH * sizeof *uiCvs);
++  const bool gen2 = game.cfg && game.cfg->gb && game.cfg->gb->gen == 2;
++  const struct pd_glyph *glyphs = NULL;
++  int glyphCount = 0;
++  if (gen2) {
++    pd_font_get(&glyphs, &glyphCount);
++    pd_font_set(NULL, 0);
++  }
++  pd_font_size_set(!settings.fontPixel);
++  pd_ui_draw(&ui, &canvas, &game, &snap, &host);
++  pd_font_size_set(0);
++  if (gen2)
++    pd_font_set(glyphs, glyphCount);
++  map_cursor_sync(&ui, &game, &snap);
++  if (companion && (ui.tab != PD_TAB_GUIDE || (ui.overlay != PD_OVERLAY_NONE && ui.overlay != PD_OVERLAY_GUIDE_NOTICE))) {
++    const int focus = focus_after_draw(&ui, focus_resolve(&ui));
++    if (ui.overlay != PD_OVERLAY_NONE ||
++        (ui.tab != PD_TAB_SETTINGS && (ui.tab != PD_TAB_PARTY || ui.summarySlot < 0) &&
++         !(ui.tab == PD_TAB_BAG && ui.bagTabs)))
++      focus_draw(&ui, focus);
++  }
++  canvas = gameCanvas;
++  uiDrawn = true;
++}
++
+ /* The companion for the web page when it is not the picture on the PC: the same screen drawn at the companion's own size,
+  * with the page's tap taken by the companion's UI instead of the game's pointer. The page's tap is applied before the
+  * draw and the hits it builds are the ones that tap uses; nothing here reaches RETRO_DEVICE_POINTER or the game's
+@@ -2535,12 +2676,17 @@ RETRO_API void retro_run(void) {
+     }
+   }
+ 
+-  if (companion) {
++  if (companion || dualMode) {
+     if (ui.tab != PD_TAB_BAG || ui.overlay != PD_OVERLAY_NONE)
+       ui.bagTabs = false; // the pocket tab bar's cursor lives only on the bag
+     // The finger over the companion, as the 3DS's stylus: down every frame it's held (drags scroll), then up. As a window,
+     // the host's mouse over it, in the window's own pixels; a press on the dimmed game beside it closes it (the app's).
+-    if (compW > 0 && compReply.ptr_valid) {
++    if (dualMode) { // the bottom screen's finger (touch_poll)
++      if (uiTouchDown)
++        pd_ui_touch(&ui, uiTouchX, uiTouchY, true);
++      else if (uiTouchWas)
++        pd_ui_touch(&ui, 0, 0, false);
++    } else if (compW > 0 && compReply.ptr_valid) {
+       const bool press = compReply.ptr_down != 0;
+       if (press && !compTouchWas && !compDimHeld && !compReply.ptr_inside) {
+         compDimHeld = true;
+@@ -2571,6 +2717,7 @@ RETRO_API void retro_run(void) {
+       pointer_canvas(&wx, &wy);
+       pd_ui_wheel(&ui, wx, wy, wheel);
+     }
++    if (companion) { // the buttons are the companion's (on two screens the companion button gives them to it)
+     const bool backing = down(B);
+     const bool shoulder = down(L) || down(R);
+     bool closeMap = false;
+@@ -2689,10 +2836,11 @@ RETRO_API void retro_run(void) {
+         }
+       }
+     }
++    } // the buttons
+   }
+   // The web page is the companion with the PC's screen left closed: a tap there queues the same actions (the PC's
+   // WITHDRAW / SWAP / DEPOSIT, a state save, FLY), and they have to run whether or not the companion is on show.
+-  if (companion || webOn) {
++  if (companion || webOn || dualMode) {
+     int uiAction = pd_ui_take_action(&ui);
+     switch (uiAction) {
+     case PD_ACTION_BOX_WITHDRAW:
+@@ -2788,7 +2936,7 @@ RETRO_API void retro_run(void) {
+     companion = false; // The native battle / Bag / party resumes with the selected action.
+   // The companion as a window keeps the game running under it, as the app's does (its keys stay the companion's).
+   const bool companionRuns = companion && companion_window();
+-  bool paused = (companion && !companionRuns) || hudFocus || (quickOpen && !flyAsk);
++  bool paused = (companion && !companionRuns && !dualMode) || hudFocus || (quickOpen && !flyAsk);
+   const bool expanded = wideSupported && settings.aspect != PD_ASPECT_ORIGINAL;
+   const bool repeat = late && canDupe && haveGameFrame && !paused && !quickOpen &&
+                       (!ff || (expanded && !repeatedFrame));
+@@ -2864,7 +3012,8 @@ RETRO_API void retro_run(void) {
+     PD_BE_AUDIO(silence, 549);
+   }
+ 
+-  if (!snap.valid || (companion && !wasCompanion) || (!companion && frames % 30 == 0))
++  if (!snap.valid || (companion && !wasCompanion) || ((!companion || dualMode) && frames % 30 == 0) ||
++      (dualMode && uiTouchDown && !uiTouchWas))
+     snapshot();
+   // BOXES reads only while it's open, or a DEPOSIT wants the boxes' names (the 3DS's pd_session frame).
+   if (boxesOk && (ui.tab == PD_TAB_BOXES || ui.overlay == PD_OVERLAY_PICK_BOX) &&
+@@ -3102,7 +3251,7 @@ RETRO_API void retro_run(void) {
+   // it), else the frame is drawn and sent as usual.
+   int av = 3;
+   const bool hidden = realEnv && realEnv(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av) && !(av & 1);
+-  if (hidden && canDupe && haveGameFrame) {
++  if (hidden && canDupe && haveGameFrame && !dualMode) {
+     if (!companion && !(quickOpen && ovPixels))
+       hud_field_tick(); // as the game's own draw below would
+     if (messageFrames > 0)
+@@ -3114,7 +3263,7 @@ RETRO_API void retro_run(void) {
+   }
+   PF_T(td0);
+   hudNativeOn = false; // the companion or the quick menu has the picture, not the HUD
+-  if (companion) {
++  if (companion && !dualMode) {
+     pd_ui_update(&ui, &snap);
+     // STATES: its slots' times and pictures, read when the tab opens, when the companion reopens on it, and every
+     // 30 frames while it shows (a host hotkey can save slot 0 meanwhile).
+@@ -3219,6 +3368,8 @@ RETRO_API void retro_run(void) {
+       hudDrawnKey = 0;
+     }
+   }
++  if (dualMode && (frames % 2 == 0 || uiTouchDown || uiTouchWas || companion || !uiDrawn))
++    dual_draw_companion();
+   PF_T(td1);
+   pf_add(PF_DRAW, td1 - td0);
+   // The companion window, for a frontend that shows it (PD_ENV_SET_COMPANION); its answer is the mouse over it, read by
+@@ -3258,7 +3409,7 @@ RETRO_API void retro_run(void) {
+     realEnv(PD_ENV_SET_COMPANION_PANEL, &panel);
+   }
+   present();
+-  haveGameFrame = !companion && !quickOpen && !hudFocus;
++  haveGameFrame = (!companion || dualMode) && !quickOpen && !hudFocus;
+   PF_T(td2);
+   pf_add(PF_PRESENT, td2 - td1);
+   pf_add(PF_TOTAL, td2 - t0);
+diff --git a/libretro/retro.map b/libretro/retro.map
+index 94e5994..6bb7eff 100644
+--- a/libretro/retro.map
++++ b/libretro/retro.map
+@@ -1 +1 @@
+-{ global: retro_*; local: *; };
++{ global: retro_*; pokedaisy_*; local: *; };
+diff --git a/linux/libretro-ds/pd_ds_libretro.cpp b/linux/libretro-ds/pd_ds_libretro.cpp
+index 24f20d1..6f640fe 100644
+--- a/linux/libretro-ds/pd_ds_libretro.cpp
++++ b/linux/libretro-ds/pd_ds_libretro.cpp
+@@ -219,8 +219,13 @@ void clear_battle() {
+   battleStrip={};battleTap={};drawnBattle={};battleBalls={};battleName.clear();battlePanelArtValid=false;
+   battleHeld=0;holdStrip=restoreGrace=0;battleActive=injectBattleTap=wasInBattle=false;
+ }
++// pokedaisy_ds_dual: a frontend with two displays (the AYN Thor) shows the top screen on one and the touch screen on
++// the other. The stage is always STACKED then (top 128,0 and touch 128,192, each 256x192): the frontend splits it.
++// Menus (the companion, the quick menu) are handed over at their own size and the frontend shows them on the touch
++// display. None of the One Screen tricks (floating panels, the battle strip) apply: the real touch screen is in view.
++bool dual_screens(){return opt("pokedaisy_ds_dual")=="enabled";}
+ bool wants_strip() {
+-  return game && battleStyle && shell.battleStrip && shell.layout==DS_ONE && !screen_override &&
++  return !dual_screens() && game && battleStyle && shell.battleStrip && shell.layout==DS_ONE && !screen_override &&
+     !manualTouch && !companion && !quickOpen;
+ }
+ DsBattleView battle_view(int bits) {
+@@ -413,6 +418,7 @@ void choose_layout() {
+       arrangement={{},{},false,false,true};
+   }
+   if(battleActive && !scene.dark)arrangement={{0,0,512,384},{}};
++  if(dual_screens()){mode=DS_STACKED;arrangement=ds_arrange(DS_STACKED,scene,true);}
+   layout=mode==DS_BOTTOM?1:mode==DS_SIDE?2:mode==DS_STACKED?3:0;
+   if(scene.hud&&!scene.dark&&!(bits&PK_NDS_FIELD_LOCKED)){std::memcpy(fieldFrame,nds->gpu.framebuffer(0),sizeof fieldFrame);fieldValid=true;++fieldRevision;}
+ }
+@@ -480,8 +486,10 @@ void quick_notice(const char* label){
+ // A slate tab under the top edge, the text at 2x where it fits the frame and at 1x where it doesn't.
+ void draw_notice(uint32_t* out){
+   pd_canvas c;pd_canvas_init(&c,512,384,out);
+-  const int scale=2*pd_text_width(notice.c_str())<=480?2:1;
+-  const int w=std::min(504,scale*pd_text_width(notice.c_str())+24), h=16*scale+8, x=(512-w)/2, y=8;
++  const bool two=dual_screens();
++  const int area=two?256:512, left=two?128:0;
++  const int scale=2*pd_text_width(notice.c_str())<=area-32?2:1;
++  const int w=std::min(area-8,scale*pd_text_width(notice.c_str())+24), h=16*scale+8, x=left+(area-w)/2, y=8;
+   pd_round_rect(&c,x,y,w,h,4,0x182028);
+   pd_round_rect(&c,x+2,y+2,w-4,h-4,3,0xf8f8f8);
+   pd_round_rect(&c,x+4,y+4,w-8,h-8,2,0x283848);
+@@ -767,6 +775,24 @@ void draw_quick() {
+     quick_list_draw(&c,"FLY TO",labels.data(),int(labels.size()),flySelected,shell.settings.hudLook);
+   }else quick_draw(&c,&presentation,items,count,std::min(quickSelected,count-1),shell.settings.hudLook);
+   quick_finish(&c);
++  if(dual_screens()){
++    // Its own size, for the touch display: the menu over a dark slate, and a refused action's answer under it.
++    for(unsigned i=0;i<341u*256u;++i){
++      const uint32_t p=quick_pixels[i];
++      const unsigned a=p==QUICK_CLEAR?0:p>>24, base=0x101820;
++      auto mix=[&](int sh){return ((((p>>sh)&255)*a+((base>>sh)&255)*(255-a))/255)<<sh;};
++      ui_pixels[i]=mix(16)|mix(8)|mix(0);
++    }
++    if(noticeFrames){
++      pd_canvas n;pd_canvas_init(&n,341,256,ui_pixels);
++      const int tw=std::min(333,pd_text_width(notice.c_str())+16);
++      pd_round_rect(&n,(341-tw)/2,228,tw,22,3,0x283848);
++      pd_text(&n,(341-tw)/2+8,231,notice.c_str(),0xf8f8f8,0x101820);
++    }
++    geometry(341,256);
++    submit(ui_pixels,341,256);
++    return;
++  }
+   // Overlay the menu on the paused composition at the same geometry as gameplay.
+   if(!stageReady){
+     choose_layout();
+diff --git a/linux/main.c b/linux/main.c
+index 02a5636..13f5325 100644
+--- a/linux/main.c
++++ b/linux/main.c
+@@ -36,7 +36,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
+ #include <sys/stat.h>
++#include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include "pd_fs.h"
+@@ -90,8 +93,46 @@ static void texture_nearest(SDL_Texture *t) {
+ #define OUT_RATE 48000
+ #define MODIFIER_TAP_FRAMES 6 // a tap of the MODIFIER alone reaches the game this long (Game Boy menus miss 1-frame presses)
+ 
++#ifndef PD_THOR_BUILD
++#define PD_THOR_BUILD "dev-thor" /* the Thor build's version (scripts/build.sh sets it) */
++#endif
+ static SDL_Window *window;
+ static SDL_Renderer *renderer;
++/* Two displays (the AYN Thor; POCKET_DUAL=1 / 0, or on by itself fullscreen with two displays): a second window on the
++ * other display. For a DS game (dualDs) the core is asked for pokedaisy_ds_dual: its 512x384 stage is then always
++ * stacked (top screen at 128,0, touch screen at 128,192), the top screen goes to the main window, the touch screen to
++ * the second one, and a touch there reaches the game. A frame of another size (the companion, the quick menu) goes to
++ * the second window while the top one keeps the game. GB / GBC / GBA games stay on the main window. */
++static SDL_Window *window2;
++static SDL_Renderer *renderer2;
++/* Game Mode on ArmadaOS (the AYN Thor): gamescope shows this process on the top screen only, and the bottom screen is a
++ * second gamescope that only its own clients reach (armada-run-bottom). There this binary starts a copy of itself as
++ * that client (--bottom-helper FILE): what the bottom screen shows goes to it through a shared file, and its touches
++ * come back the same way. */
++#define BOTTOM_MAX_W 640
++#define BOTTOM_MAX_H 480
++struct bottom_shm {
++  uint32_t magic;            // BOTTOM_MAGIC once set up
++  uint32_t seq;              // odd while the picture is being written
++  uint32_t w, h;             // the picture (XRGB8888, BOTTOM_MAX_W pitch); 0 = black
++  uint32_t quit;             // the game is closing: the helper leaves
++  uint32_t helperW, helperH; // the helper's screen, once it is up
++  uint32_t touchDown, touchU, touchV, touchTaps; // the finger over the picture, 0-65535 across it
++  uint32_t pixels[BOTTOM_MAX_W * BOTTOM_MAX_H];
++};
++#define BOTTOM_MAGIC 0x50444254u
++static struct bottom_shm *shm;
++static char shmPath[PATH_MAX];
++static pid_t helperPid;
++static bool bottom_ok(void) { return renderer2 || shm; }
++static bool dual, dualDs;
++/* GB / GBC / GBA on two screens (dualGb): the core is asked for pokedaisy_dual and draws, as the Android app, the game
++ * on the top screen and the companion, live and worked by touch, on the bottom one. Its frame is both stacked:
++ * pokedaisy_dual_layout says the game's size (dualGW x dualGH, top left) and the companion's (dualUW x dualUH, under). */
++static bool dualGb;
++static int dualGW, dualGH, dualUW, dualUH;
++static void (*dualLayout)(int *, int *, int *, int *);
++static char bottomPanel[32] = "auto";
+ static SDL_AudioDeviceID audio;
+ static volatile sig_atomic_t running = 1;
+ static int appError;
+@@ -446,6 +487,64 @@ static void pointer_at(int x, int y) {
+   pointerX = px < -0x7FFF ? -0x7FFF : px > 0x7FFF ? 0x7FFF : px;
+   pointerY = py < -0x7FFF ? -0x7FFF : py > 0x7FFF ? 0x7FFF : py;
+ }
++/* With the DS split over two displays only the second one is a touch screen: a touch there lands on the stage's touch
++ * screen (128,192 256x192 of 512x384). Elsewhere, the frame as shown on the main window. */
++static SDL_Rect botRect;
++static bool botStage;
++static void pointer_frame(long fx, long fy, long fw, long fh) {
++  int px = (int)(fx * 0xFFFE / fw) - 0x7FFF, py = (int)(fy * 0xFFFE / fh) - 0x7FFF;
++  pointerX = px < -0x7FFF ? -0x7FFF : px > 0x7FFF ? 0x7FFF : px;
++  pointerY = py < -0x7FFF ? -0x7FFF : py > 0x7FFF ? 0x7FFF : py;
++}
++/* A touch on the bottom screen's picture, u / v 0-65535 across it, onto the core's frame. */
++static bool pointer_bottom(long u, long v) {
++  if (!botStage || u < 0 || v < 0 || u > 65535 || v > 65535)
++    return false;
++  if (dualGb && dualGW > 0) {
++    const long fw = dualGW > dualUW ? dualGW : dualUW, fh = dualGH + dualUH;
++    pointer_frame(u * dualUW / 65536, dualGH + v * dualUH / 65536, fw, fh);
++    return true;
++  }
++  if (dualDs) {
++    pointer_frame(128 + u * 256 / 65536, 192 + v * 192 / 65536, 512, 384);
++    return true;
++  }
++  return false;
++}
++static bool pointer_from(Uint32 windowId, int x, int y) {
++  if (window2 && windowId == SDL_GetWindowID(window2) && (dualGb || dualDs)) {
++    if (botRect.w <= 0 || botRect.h <= 0)
++      return false;
++    return pointer_bottom((long)(x - botRect.x) * 65536 / botRect.w, (long)(y - botRect.y) * 65536 / botRect.h);
++  }
++  if (dualGb && dualGW > 0) {
++    // The core's frame is the game over the companion: a touch on either screen lands on its part of it.
++    const long fw = dualGW > dualUW ? dualGW : dualUW, fh = dualGH + dualUH;
++    if (window2 && windowId == SDL_GetWindowID(window2)) {
++      if (botRect.w <= 0 || botRect.h <= 0)
++        return false;
++      pointer_frame((long)(x - botRect.x) * dualUW / botRect.w, dualGH + (long)(y - botRect.y) * dualUH / botRect.h,
++                    fw, fh);
++      return true;
++    }
++    if (frameRect.w <= 0 || frameRect.h <= 0)
++      return false;
++    long gy = (long)(y - frameRect.y) * dualGH / frameRect.h;
++    pointer_frame((long)(x - frameRect.x) * dualGW / frameRect.w, gy < 0 ? 0 : gy >= dualGH ? dualGH - 1 : gy, fw, fh);
++    return true;
++  }
++  if (!dualDs) {
++    pointer_at(x, y);
++    return true;
++  }
++  if (!window2 || windowId != SDL_GetWindowID(window2) || !botStage || botRect.w <= 0 || botRect.h <= 0)
++    return false;
++  long fx = 128 + (long)(x - botRect.x) * 256 / botRect.w, fy = 192 + (long)(y - botRect.y) * 192 / botRect.h;
++  int px = (int)(fx * 0xFFFE / 512) - 0x7FFF, py = (int)(fy * 0xFFFE / 384) - 0x7FFF;
++  pointerX = px < -0x7FFF ? -0x7FFF : px > 0x7FFF ? 0x7FFF : px;
++  pointerY = py < -0x7FFF ? -0x7FFF : py > 0x7FFF ? 0x7FFF : py;
++  return true;
++}
+ static bool audioLost, outputChanged;
+ static int key_named(const char *s);
+ /* POCKET_KEYS="TICK:KEY[:HOLD],...": presses scripted by loop tick (each events() call), held HOLD ticks (2), for
+@@ -589,8 +688,9 @@ static void events(void) {
+     }
+     if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) {
+       mouseWindowX = e.button.x, mouseWindowY = e.button.y;
+-      pointer_at(e.button.x, e.button.y);
+-      pointerHeld = e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT;
++      // Two screens: a touch on the top screen isn't the DS touch screen's (pointer_from says where it lands).
++      const bool here = pointer_from(e.button.windowID, e.button.x, e.button.y);
++      pointerHeld = here && e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT;
+       if (pointerHeld) {
+         pointerPulse = 1; // a click the core sees even when press and release fall in one frame
+         libraryClick = true;
+@@ -608,7 +708,7 @@ static void events(void) {
+ #endif
+     if (e.type == SDL_MOUSEMOTION) {
+       mouseWindowX = e.motion.x, mouseWindowY = e.motion.y;
+-      pointer_at(e.motion.x, e.motion.y);
++      pointer_from(e.motion.windowID, e.motion.x, e.motion.y);
+     }
+     if (e.type == SDL_MOUSEWHEEL) {
+       int steps = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+@@ -632,6 +732,25 @@ static void events(void) {
+   }
+   script_mouse();
+   script_resize();
++  if (shm && (dualDs || dualGb)) {
++    // The bottom screen's touches, from the helper: a tap that came and went between two looks still presses once.
++    static uint32_t taps;
++    static bool fromHelper;
++    const uint32_t nowTaps = __atomic_load_n(&shm->touchTaps, __ATOMIC_ACQUIRE);
++    const bool down = __atomic_load_n(&shm->touchDown, __ATOMIC_ACQUIRE);
++    if (down || nowTaps != taps) {
++      if (pointer_bottom(shm->touchU, shm->touchV)) {
++        pointerHeld = down;
++        if (nowTaps != taps)
++          pointerPulse = 1;
++        fromHelper = true;
++      }
++    } else if (fromHelper) {
++      pointerHeld = false;
++      fromHelper = false;
++    }
++    taps = nowTaps;
++  }
+   script_keys();
+ }
+ /* POCKET_MOUSE="TICK:X:Y[:c],...": where the cursor is (window pixels) from that tick on, ",c" clicking then (",r" a right click), for
+@@ -1346,6 +1465,7 @@ static bool core_open(const char *path) {
+   SYM(cheat_reset, "retro_cheat_reset")
+   SYM(cheat_set, "retro_cheat_set")
+ #undef SYM
++  *(void **)&dualLayout = dlsym(core.dl, "pokedaisy_dual_layout"); // the GB / GBA cores' two-screen frame, optional
+   return true;
+ }
+ #ifdef POCKET_PC_GAMES
+@@ -1850,6 +1970,12 @@ static bool environment(unsigned cmd, void *data) {
+     // ASPECT is the companion's own (the app's SETTINGS > SCREEN): auto leaves its file's setting be.
+     if (!strcmp(v->key, "pokedaisy_aspect"))
+       v->value = "auto";
++    if (!strcmp(v->key, "pokedaisy_ds_dual"))
++      v->value = dualDs ? "enabled" : "disabled";
++    if (!strcmp(v->key, "pokedaisy_dual"))
++      v->value = dualGb ? "enabled" : "disabled";
++    if (!strcmp(v->key, "pokedaisy_bottom_panel"))
++      v->value = bottomPanel;
+ #ifdef POCKET_PC_GAMES
+     // mkxp-z: our preload scripts on (their option is "mkxp-z_preload-" + the file name in hex; "pokedaisy_" is
+     // 706f6b6564616973795f), threaded audio off (save states and rewind need it off), states up to 512 MB.
+@@ -2100,6 +2226,108 @@ static bool environment(unsigned cmd, void *data) {
+ }
+ 
+ /* ---- video ---- */
++static SDL_Texture *topTex, *botTex; // the DS top screen (main renderer), what the touch display shows (renderer2)
++static enum retro_pixel_format topFmt, botFmt;
++static int botW, botH;     // the part of botTex in use
++static bool topValid; // botStage (above): the touch screen is shown (touches reach the game), else a menu
++static SDL_Texture *dual_texture(SDL_Renderer *r, SDL_Texture *t, enum retro_pixel_format *made, int w, int h) {
++  int tw = 0, th = 0;
++  if (t && *made == pixelFormat && SDL_QueryTexture(t, NULL, NULL, &tw, &th) == 0 && tw >= w && th >= h)
++    return t;
++  if (t)
++    SDL_DestroyTexture(t);
++  *made = pixelFormat;
++  t = SDL_CreateTexture(r,
++                        pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888 ? SDL_PIXELFORMAT_ARGB8888
++                        : pixelFormat == RETRO_PIXEL_FORMAT_RGB565 ? SDL_PIXELFORMAT_RGB565
++                                                                   : SDL_PIXELFORMAT_ARGB1555,
++                        SDL_TEXTUREACCESS_STREAMING, w, h);
++  if (t)
++    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_NONE);
++  return t;
++}
++/* What the bottom screen shows: a w x h picture in the core's format (w = 0: black). stage: touches reach the game. */
++static void bottom_put(const void *data, int w, int h, size_t pitch, bool stage) {
++  if (w > BOTTOM_MAX_W || h > BOTTOM_MAX_H)
++    return;
++  botW = w, botH = h, botStage = stage && w > 0;
++  if (renderer2) {
++    botTex = dual_texture(renderer2, botTex, &botFmt, BOTTOM_MAX_W, BOTTOM_MAX_H);
++    SDL_Rect r = {0, 0, w, h};
++    if (botTex && w > 0)
++      SDL_UpdateTexture(botTex, &r, data, (int)pitch);
++    return;
++  }
++  if (!shm)
++    return;
++  __atomic_add_fetch(&shm->seq, 1, __ATOMIC_ACQ_REL); // odd: writing
++  for (int y = 0; y < h; y++) {
++    const unsigned char *row = (const unsigned char *)data + (size_t)y * pitch;
++    uint32_t *d = shm->pixels + (size_t)y * BOTTOM_MAX_W;
++    if (pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888)
++      memcpy(d, row, (size_t)w * 4);
++    else if (pixelFormat == RETRO_PIXEL_FORMAT_RGB565)
++      for (int x = 0; x < w; x++) {
++        unsigned p = ((const uint16_t *)row)[x];
++        d[x] = ((p >> 11 & 31) * 255 / 31) << 16 | ((p >> 5 & 63) * 255 / 63) << 8 | (p & 31) * 255 / 31;
++      }
++    else
++      for (int x = 0; x < w; x++) {
++        unsigned p = ((const uint16_t *)row)[x];
++        d[x] = ((p >> 10 & 31) * 255 / 31) << 16 | ((p >> 5 & 31) * 255 / 31) << 8 | (p & 31) * 255 / 31;
++      }
++  }
++  shm->w = (uint32_t)w;
++  shm->h = (uint32_t)h;
++  __atomic_add_fetch(&shm->seq, 1, __ATOMIC_ACQ_REL); // even: done
++}
++static void dual_frame(const void *data, unsigned w, unsigned h, size_t pitch) {
++  const int bpp = pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2;
++  const unsigned char *px = data;
++  if (!bottom_ok())
++    return;
++  if (w == 512 && h == 384) {
++    topTex = dual_texture(renderer, topTex, &topFmt, 256, 192);
++    SDL_Rect r = {0, 0, 256, 192};
++    if (topTex)
++      SDL_UpdateTexture(topTex, &r, px + 128 * bpp, (int)pitch);
++    topValid = true;
++    bottom_put(px + 192 * pitch + 128 * bpp, 256, 192, pitch, true);
++  } else
++    bottom_put(data, (int)w, (int)h, pitch, false);
++}
++/* A w x h picture as large as an ow x oh output holds keeping its shape, centred. */
++static SDL_Rect fit_rect(int ow, int oh, int w, int h) {
++  SDL_Rect r = {0, 0, ow, oh};
++  if (w <= 0 || h <= 0)
++    return r;
++  if ((long)ow * h < (long)oh * w)
++    r.h = (int)((long)ow * h / w);
++  else
++    r.w = (int)((long)oh * w / h);
++  r.x = (ow - r.w) / 2;
++  r.y = (oh - r.h) / 2;
++  return r;
++}
++static void present_bottom(void) {
++  if (shm && !dualDs && !dualGb && shm->w) {
++    __atomic_add_fetch(&shm->seq, 1, __ATOMIC_ACQ_REL);
++    shm->w = shm->h = 0; // no game: black
++    __atomic_add_fetch(&shm->seq, 1, __ATOMIC_ACQ_REL);
++  }
++  if (!renderer2)
++    return;
++  SDL_RenderClear(renderer2);
++  int ow = 0, oh = 0;
++  SDL_GetRendererOutputSize(renderer2, &ow, &oh);
++  botRect = (SDL_Rect){0, 0, 0, 0};
++  if ((dualDs || dualGb) && botTex && botW > 0) {
++    botRect = fit_rect(ow, oh, botW, botH);
++    SDL_Rect src = {0, 0, botW, botH};
++    SDL_RenderCopy(renderer2, botTex, &src, &botRect);
++  }
++  SDL_RenderPresent(renderer2);
++}
+ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch) {
+   panelActive = panelPending;
+   panelPending = false;
+@@ -2139,6 +2367,18 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+     fprintf(stderr, "Frame: %ux%u\n", w, h);
+   frameW = (int)w;
+   frameH = (int)h;
++  if (dualDs)
++    dual_frame(data, w, h, pitch);
++  if (dualGb && dualLayout) {
++    dualLayout(&dualGW, &dualGH, &dualUW, &dualUH);
++    if (dualUW > 0 && dualGH > 0 && (int)h == dualGH + dualUH && dualGW <= (int)w && dualUW <= (int)w) {
++      // The top window shows the game's part of frameTexture (frame_place sizes it), the companion goes below.
++      frameW = dualGW;
++      frameH = dualGH;
++      bottom_put((const unsigned char *)data + (size_t)dualGH * pitch, dualUW, dualUH, pitch, true);
++    } else
++      dualGW = 0;
++  }
+ }
+ #ifdef POCKET_PC_GAMES
+ static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch) { video_refresh(data, w, h, pitch); }
+@@ -2326,7 +2566,12 @@ static void present_game(const struct pd_menu *menu) {
+   SDL_GetRendererOutputSize(renderer, &ow, &oh);
+   SDL_RenderClear(renderer);
+   frameRect = frame_place(ow, oh);
+-  if (frameTexture && frameW > 0) {
++  if (dualDs) {
++    if (topTex && topValid) {
++      SDL_Rect src = {0, 0, 256, 192}, dst = fit_rect(ow, oh, 256, 192);
++      SDL_RenderCopy(renderer, topTex, &src, &dst);
++    }
++  } else if (frameTexture && frameW > 0) {
+     SDL_Rect src = {0, 0, frameW, frameH};
+     SDL_FRect dst = {(float)frameRect.x, (float)frameRect.y, (float)frameRect.w, (float)frameRect.h};
+     SDL_RenderCopyF(renderer, frameTexture, &src, &dst);
+@@ -2447,6 +2692,8 @@ static void present_game(const struct pd_menu *menu) {
+     overlay_draw(false);
+   uint64_t t = SDL_GetPerformanceCounter();
+   SDL_RenderPresent(renderer);
++  if (dualDs || dualGb)
++    present_bottom();
+   presentMs += (double)(SDL_GetPerformanceCounter() - t) * 1000.0 / SDL_GetPerformanceFrequency();
+ }
+ static bool capture(const char *path) {
+@@ -2755,7 +3002,8 @@ static bool vsyncPaced;
+ static int screenHz;
+ static void pacing_start(double gameHz) {
+   SDL_DisplayMode mode = {0};
+-  screenHz = SDL_GetCurrentDisplayMode(0, &mode) == 0 ? mode.refresh_rate : 0;
++  int shown = window ? SDL_GetWindowDisplayIndex(window) : 0;
++  screenHz = SDL_GetCurrentDisplayMode(shown < 0 ? 0 : shown, &mode) == 0 ? mode.refresh_rate : 0;
+   SDL_RendererInfo info;
+   vsyncPaced = !getenv("POCKET_NO_VSYNC") && screenHz >= 58 && screenHz <= 62 &&
+                SDL_GetRendererInfo(renderer, &info) == 0 && (info.flags & SDL_RENDERER_PRESENTVSYNC) && gameHz > 0;
+@@ -3101,7 +3349,35 @@ static void unpacking_notice(void) {
+   library_present(NULL);
+   libraryBusy = NULL;
+ }
++static void run_game_on(const char *path, int maxFrames, const char *shot, bool fromList);
+ static void run_game(const char *path, int maxFrames, const char *shot, bool fromList) {
++  const char *coreName = core_for(path);
++  dualDs = dual && bottom_ok() && coreName && strstr(coreName, "_ds_");
++  dualGb = dual && bottom_ok() && coreName && !strstr(coreName, "_ds_");
++  dualGW = 0;
++  topValid = false, botW = botH = 0, botStage = false;
++  if (renderer2) {
++    int bw = 0, bh = 0;
++    SDL_GetRendererOutputSize(renderer2, &bw, &bh);
++    snprintf(bottomPanel, sizeof bottomPanel, "%dx%d", bw, bh);
++  } else if (shm) {
++    // The helper says its screen once it is up (it was started with the game list).
++    for (int i = 0; i < 300 && !__atomic_load_n(&shm->helperW, __ATOMIC_ACQUIRE); i++)
++      SDL_Delay(10);
++    if (shm->helperW && shm->helperH)
++      snprintf(bottomPanel, sizeof bottomPanel, "%ux%u", shm->helperW, shm->helperH);
++    else
++      snprintf(bottomPanel, sizeof bottomPanel, "1240x1080");
++  }
++  if (dualGb)
++    fprintf(stderr, "Dual screens: game on the main display, companion on the second (%s)\n", bottomPanel);
++  if (dualDs)
++    fprintf(stderr, "Dual screens: top screen on the main display, touch screen on the second\n");
++  run_game_on(path, maxFrames, shot, fromList);
++  dualDs = dualGb = false;
++  present_bottom(); // back to black
++}
++static void run_game_on(const char *path, int maxFrames, const char *shot, bool fromList) {
+   const char *romPath = path;
+   char unzipped[PATH_MAX - 8]; // its name and .sav still fit sav below
+   if (rom_zipped(path)) {
+@@ -3178,6 +3454,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+   } else {
+     pd_save_path(savesDir, path, sav, sizeof sav);
+     snprintf(backups, sizeof backups, "%s/pokedaisy-backups", savesDir);
++    // A save brought from the Android app (or mGBA / RetroArch) is named after the ROM without its extension:
++    // "Pokemon Emerald.sav" (or .srm) for "Pokemon Emerald.gba". With none under this host's own name, it's renamed
++    // to that once and played from there.
++    if (access(sav, F_OK)) {
++      const char *dot = strrchr(name, '.');
++      const int stem = dot ? (int)(dot - name) : (int)strlen(name);
++      const char *exts[] = {".sav", ".srm", ".SAV", ".SRM"};
++      for (int i = 0; i < 4; i++) {
++        char alt[PATH_MAX * 2];
++        snprintf(alt, sizeof alt, "%s/%.*s%s", savesDir, stem, name, exts[i]);
++        if (!access(alt, F_OK) && !rename(alt, sav)) {
++          fprintf(stderr, "Save: using %s (renamed to %s)\n", alt, sav);
++          break;
++        }
++      }
++    }
+   }
+   char ownSave[PATH_MAX * 2], shared[PATH_MAX * 2];
+   int share = saveFile || exists(sav) ? 0 : shared_save_path(romPath, name, shared, sizeof shared);
+@@ -4620,7 +4912,341 @@ static void exe_dir(const char *argv0) {
+ #endif
+   snprintf(exeDir, sizeof exeDir, "%s", p);
+ }
++/* ---- the bottom-screen helper (Game Mode) ---- */
++#include <SDL_syswm.h>
++#include <glob.h>
++/* gamescope shows one window per screen: the one whose app id is the base layer's (Steam sets that on the top
++ * screen; nothing does on the bottom one), else its own pick, which can be another client there (Plasma Mobile).
++ * The helper's window gets an app id and is made the bottom gamescope's base layer, through Xlib loaded at run time. */
++static void helper_claim_focus(SDL_Window *w) {
++  SDL_SysWMinfo info;
++  SDL_VERSION(&info.version);
++  if (!SDL_GetWindowWMInfo(w, &info) || info.subsystem != SDL_SYSWM_X11) {
++    fprintf(stderr, "bottom helper: not on X11 (%s), can't claim the screen\n", SDL_GetCurrentVideoDriver());
++    return;
++  }
++  void *x = dlopen("libX11.so.6", RTLD_NOW);
++  if (!x) {
++    fprintf(stderr, "bottom helper: no libX11\n");
++    return;
++  }
++  Atom (*intern)(Display *, const char *, Bool) = (Atom(*)(Display *, const char *, Bool))dlsym(x, "XInternAtom");
++  int (*change)(Display *, Window, Atom, Atom, int, int, const unsigned char *, int) =
++      (int (*)(Display *, Window, Atom, Atom, int, int, const unsigned char *, int))dlsym(x, "XChangeProperty");
++  Window (*rootOf)(Display *) = (Window(*)(Display *))dlsym(x, "XDefaultRootWindow");
++  int (*flush)(Display *) = (int (*)(Display *))dlsym(x, "XFlush");
++  if (!intern || !change || !rootOf || !flush)
++    return;
++  Display *d = info.info.x11.display;
++  const long appid = 7769; // any id: only that the base layer names this window's
++  const Atom cardinal = 6; // XA_CARDINAL
++  change(d, info.info.x11.window, intern(d, "STEAM_GAME", False), cardinal, 32, 0 /* PropModeReplace */,
++         (const unsigned char *)&appid, 1);
++  change(d, rootOf(d), intern(d, "GAMESCOPECTRL_BASELAYER_APPID", False), cardinal, 32, 0,
++         (const unsigned char *)&appid, 1);
++  flush(d);
++  fprintf(stderr, "bottom helper: claimed the bottom screen (window %lu)\n", (unsigned long)info.info.x11.window);
++}
++/* What the bottom panel is doing, for the log: lit or not, and its backlight. */
++static void helper_panel_log(const char *when, unsigned frames) {
++  char line[512] = "", buf[64];
++  glob_t g;
++  if (glob("/sys/class/drm/card*-DSI-1/enabled", 0, NULL, &g) == 0) {
++    for (size_t i = 0; i < g.gl_pathc; i++) {
++      FILE *f = fopen(g.gl_pathv[i], "r");
++      if (f && fgets(buf, sizeof buf, f)) {
++        buf[strcspn(buf, "\n")] = 0;
++        snprintf(line + strlen(line), sizeof line - strlen(line), " DSI-1 %s", buf);
++      }
++      if (f)
++        fclose(f);
++    }
++    globfree(&g);
++  }
++  if (glob("/sys/class/backlight/*dsi.0/brightness", 0, NULL, &g) == 0) {
++    FILE *f = g.gl_pathc ? fopen(g.gl_pathv[0], "r") : NULL;
++    if (f && fgets(buf, sizeof buf, f)) {
++      buf[strcspn(buf, "\n")] = 0;
++      snprintf(line + strlen(line), sizeof line - strlen(line), ", backlight %s", buf);
++    }
++    if (f)
++      fclose(f);
++    globfree(&g);
++  }
++  fprintf(stderr, "bottom helper %s: %u pictures shown,%s\n", when, frames, line[0] ? line : " panel state unknown");
++}
++/* The bottom gamescope's own Xwayland: the DISPLAY its children got, read from one of them (bottom-gamescope-ready
++ * stays as `sleep infinity`, with ARMADA_BOTTOM_GAMESCOPE_PID in its environment). "" when none is found. */
++static void bottom_xdisplay(char *out, size_t n) {
++  out[0] = 0;
++  DIR *d = opendir("/proc");
++  struct dirent *e;
++  while (d && (e = readdir(d)) && !out[0]) {
++    if (e->d_name[0] < '1' || e->d_name[0] > '9')
++      continue;
++    static char env[65536];
++    char p[300];
++    snprintf(p, sizeof p, "/proc/%s/environ", e->d_name);
++    int fd = open(p, O_RDONLY);
++    if (fd < 0)
++      continue;
++    ssize_t len = read(fd, env, sizeof env - 1);
++    close(fd);
++    if (len <= 0)
++      continue;
++    env[len] = 0;
++    bool bottom = false;
++    const char *display = NULL;
++    for (char *v = env; v < env + len; v += strlen(v) + 1) {
++      if (!strncmp(v, "ARMADA_BOTTOM_GAMESCOPE_PID=", 28))
++        bottom = true;
++      if (!strncmp(v, "DISPLAY=", 8))
++        display = v + 8;
++    }
++    if (bottom && display && *display)
++      snprintf(out, n, "%s", display);
++  }
++  if (d)
++    closedir(d);
++}
++/* Started as a client of ArmadaOS's bottom gamescope: shows the shared picture full screen and writes its touches back. */
++#define PD_BUILD_TAG PD_THOR_BUILD
++static int bottom_helper(const char *path) {
++  fprintf(stderr, "bottom helper: build %s\n", PD_BUILD_TAG);
++  int fd = open(path, O_RDWR);
++  struct bottom_shm *b = fd >= 0 ? mmap(NULL, sizeof *b, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
++  if (b == MAP_FAILED || b->magic != BOTTOM_MAGIC) {
++    fprintf(stderr, "bottom helper: no shared picture at %s\n", path);
++    return 1;
++  }
++  close(fd);
++  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
++  SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // the fingers themselves, below
++  fprintf(stderr, "bottom helper: DISPLAY=%s WAYLAND_DISPLAY=%s\n", getenv("DISPLAY") ? getenv("DISPLAY") : "",
++          getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "");
++  // The bottom gamescope is its Wayland socket (gamescope-secondary). DISPLAY here is the game's own, the top screen's
++  // Xwayland, kept from the game's environment: going there put this window on the top screen, never the bottom.
++  SDL_version sv;
++  SDL_GetVersion(&sv);
++  fprintf(stderr, "bottom helper: SDL %d.%d.%d (%s)%s\n", sv.major, sv.minor, sv.patch, SDL_GetRevision(),
++          getenv("POCKET_HELPER_BUNDLED") ? ", the AppImage's own" : "");
++  const char *mainDisplay = getenv("POCKET_MAIN_DISPLAY");
++  const char *wl = getenv("WAYLAND_DISPLAY");
++  bool up = false;
++  // 1. The bottom gamescope's Wayland socket (gamescope-secondary).
++  if (wl && *wl && !getenv("POCKET_HELPER_DRIVER")) {
++    char sock[PATH_MAX];
++    snprintf(sock, sizeof sock, "%s/%s", getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "", wl);
++    char *keep = getenv("DISPLAY") ? strdup(getenv("DISPLAY")) : NULL;
++    setenv("SDL_VIDEODRIVER", "wayland", 1);
++    unsetenv("DISPLAY");
++    up = SDL_Init(SDL_INIT_VIDEO) == 0;
++    if (!up) {
++      fprintf(stderr, "bottom helper: wayland on %s (%s): %s\n", sock, access(sock, F_OK) ? "missing" : "there",
++              SDL_GetError());
++      SDL_Quit();
++      // 2. The same with the AppImage's own SDL (the system's may lack Wayland, or refuse gamescope's).
++      const char *fallback = getenv("POKEDAISY_SDL_FALLBACK");
++      char self[PATH_MAX];
++      ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
++      if (fallback && *fallback && !getenv("POCKET_HELPER_BUNDLED") && n > 0) {
++        self[n] = 0;
++        setenv("LD_LIBRARY_PATH", fallback, 1);
++        setenv("POCKET_HELPER_BUNDLED", "1", 1);
++        if (keep)
++          setenv("DISPLAY", keep, 1);
++        unsetenv("SDL_VIDEODRIVER");
++        fprintf(stderr, "bottom helper: trying again with the AppImage's SDL\n");
++        execl(self, self, "--bottom-helper", path, (char *)NULL);
++      }
++    }
++    free(keep);
++  }
++  // 3. The bottom gamescope's Xwayland, found from its children - never the game's own (the top screen).
++  if (!up) {
++    char x[64];
++    bottom_xdisplay(x, sizeof x);
++    fprintf(stderr, "bottom helper: bottom Xwayland %s\n", x[0] ? x : "not found");
++    if (x[0] && strcmp(x, mainDisplay ? mainDisplay : "")) {
++      setenv("DISPLAY", x, 1);
++      setenv("SDL_VIDEODRIVER", "x11", 1);
++      up = SDL_Init(SDL_INIT_VIDEO) == 0;
++      if (!up)
++        fprintf(stderr, "bottom helper: x11 on %s: %s\n", x, SDL_GetError());
++    }
++  }
++  if (!up) {
++    fprintf(stderr, "bottom helper: no way onto the bottom screen\n");
++    return 1;
++  }
++  SDL_DisplayMode m = {0};
++  SDL_GetCurrentDisplayMode(0, &m);
++  SDL_Window *w = SDL_CreateWindow("PokeDaisy Bottom Screen", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
++                                   m.w > 0 ? m.w : 1240, m.h > 0 ? m.h : 1080, SDL_WINDOW_FULLSCREEN_DESKTOP);
++  SDL_Renderer *r = w ? SDL_CreateRenderer(w, -1, SDL_RENDERER_PRESENTVSYNC) : NULL;
++  if (!r && w)
++    r = SDL_CreateRenderer(w, -1, 0);
++  SDL_Texture *t = r ? SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, BOTTOM_MAX_W,
++                                         BOTTOM_MAX_H) : NULL;
++  if (!t) {
++    fprintf(stderr, "bottom helper: %s\n", SDL_GetError());
++    return 1;
++  }
++  SDL_ShowCursor(SDL_DISABLE);
++  SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
++  // (mainDisplay: above)
++  if (getenv("DISPLAY") && strcmp(getenv("DISPLAY"), ":0") && !(mainDisplay && !strcmp(mainDisplay, getenv("DISPLAY"))))
++    helper_claim_focus(w); // only ever on the bottom gamescope's own Xwayland, never the top screen's
++  SDL_RaiseWindow(w);
++  int ow = 0, oh = 0;
++  SDL_GetRendererOutputSize(r, &ow, &oh);
++  int ww = 0, wh = 0;
++  SDL_GetWindowSize(w, &ww, &wh);
++  __atomic_store_n(&b->helperW, (uint32_t)ow, __ATOMIC_RELEASE);
++  __atomic_store_n(&b->helperH, (uint32_t)oh, __ATOMIC_RELEASE);
++  fprintf(stderr, "bottom helper: %dx%d on %s\n", ow, oh, SDL_GetCurrentVideoDriver());
++  helper_panel_log("start", 0);
++  unsigned pictures = 0, loops = 0;
++  uint32_t shown = ~0u, pw = 0, ph = 0;
++  SDL_Rect place = {0, 0, 0, 0};
++  SDL_FingerID finger = 0;
++  bool fingerOn = false;
++  const pid_t game = getppid();
++  for (bool on = true; on && !__atomic_load_n(&b->quit, __ATOMIC_ACQUIRE);) {
++    if (getppid() != game)
++      break; // the game is gone
++    SDL_Event e;
++    while (SDL_PollEvent(&e)) {
++      if (e.type == SDL_QUIT)
++        on = false;
++      if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
++        SDL_GetRendererOutputSize(r, &ow, &oh);
++        SDL_GetWindowSize(w, &ww, &wh);
++      }
++      // A finger, or (without touch) the mouse: where on the picture, 0-65535 across it.
++      bool isDown = false, isUp = false, isMove = false;
++      float fx = 0, fy = 0;
++      if ((e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION || e.type == SDL_FINGERUP) &&
++          (!fingerOn || e.tfinger.fingerId == finger || e.type == SDL_FINGERDOWN)) {
++        if (e.type == SDL_FINGERDOWN && fingerOn)
++          continue; // one finger at a time
++        fx = e.tfinger.x * ow, fy = e.tfinger.y * oh;
++        isDown = e.type == SDL_FINGERDOWN, isUp = e.type == SDL_FINGERUP, isMove = e.type == SDL_FINGERMOTION;
++        finger = e.tfinger.fingerId;
++      } else if ((e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) && e.button.which != SDL_TOUCH_MOUSEID) {
++        fx = ww ? (float)e.button.x * ow / ww : 0, fy = wh ? (float)e.button.y * oh / wh : 0;
++        isDown = e.type == SDL_MOUSEBUTTONDOWN, isUp = !isDown;
++      } else if (e.type == SDL_MOUSEMOTION && e.motion.which != SDL_TOUCH_MOUSEID && fingerOn) {
++        fx = ww ? (float)e.motion.x * ow / ww : 0, fy = wh ? (float)e.motion.y * oh / wh : 0;
++        isMove = true;
++      } else
++        continue;
++      if (place.w > 0 && place.h > 0) {
++        long u = (long)((fx - place.x) * 65536 / place.w), v = (long)((fy - place.y) * 65536 / place.h);
++        u = u < 0 ? 0 : u > 65535 ? 65535 : u;
++        v = v < 0 ? 0 : v > 65535 ? 65535 : v;
++        b->touchU = (uint32_t)u;
++        b->touchV = (uint32_t)v;
++      }
++      if (isDown && place.w > 0) {
++        fingerOn = true;
++        __atomic_add_fetch(&b->touchTaps, 1, __ATOMIC_ACQ_REL);
++        __atomic_store_n(&b->touchDown, 1, __ATOMIC_RELEASE);
++      } else if (isUp) {
++        fingerOn = false;
++        __atomic_store_n(&b->touchDown, 0, __ATOMIC_RELEASE);
++      }
++      (void)isMove;
++    }
++    const uint32_t seq = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
++    if (seq != shown && !(seq & 1)) {
++      const uint32_t nw = b->w, nh = b->h;
++      if (nw && nh && nw <= BOTTOM_MAX_W && nh <= BOTTOM_MAX_H) {
++        SDL_Rect area = {0, 0, (int)nw, (int)nh};
++        SDL_UpdateTexture(t, &area, b->pixels, BOTTOM_MAX_W * 4);
++      }
++      if (__atomic_load_n(&b->seq, __ATOMIC_ACQUIRE) == seq) // not torn: else again next time
++        shown = seq, pw = nw, ph = nh, pictures++;
++    }
++    if (++loops == 120 || loops == 600 || loops == 1800)
++      helper_panel_log(loops == 120 ? "after 2 s" : loops == 600 ? "after 10 s" : "after 30 s", pictures);
++    SDL_RenderClear(r);
++    place = (SDL_Rect){0, 0, 0, 0};
++    if (pw && ph) {
++      place = fit_rect(ow, oh, (int)pw, (int)ph);
++      SDL_Rect src = {0, 0, (int)pw, (int)ph};
++      SDL_RenderCopy(r, t, &src, &place);
++    }
++    SDL_RenderPresent(r); // vsync paces this loop
++  }
++  SDL_Quit();
++  return 0;
++}
++/* Game Mode on ArmadaOS: the bottom gamescope is up (its environment file is written) and armada-run-bottom can reach
++ * it. Starts the helper there and shares the picture with it. */
++static bool bottom_helper_start(void) {
++  const char *runtime = getenv("XDG_RUNTIME_DIR");
++  char envFile[PATH_MAX], self[PATH_MAX];
++  if (!runtime)
++    return false;
++  snprintf(envFile, sizeof envFile, "%s/armada-bottom-env", runtime);
++  const char *runner = getenv("POCKET_RUN_BOTTOM") ? getenv("POCKET_RUN_BOTTOM") : "/usr/bin/armada-run-bottom";
++  if (access(envFile, R_OK) || access(runner, X_OK))
++    return false;
++  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
++  if (n <= 0)
++    return false;
++  self[n] = 0;
++  snprintf(shmPath, sizeof shmPath, "%s/pokedaisy-bottom-%d", runtime, (int)getpid());
++  int fd = open(shmPath, O_RDWR | O_CREAT | O_TRUNC, 0600);
++  if (fd < 0 || ftruncate(fd, sizeof *shm)) {
++    if (fd >= 0)
++      close(fd);
++    return false;
++  }
++  shm = mmap(NULL, sizeof *shm, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  close(fd);
++  if (shm == MAP_FAILED) {
++    shm = NULL;
++    unlink(shmPath);
++    return false;
++  }
++  memset(shm, 0, offsetof(struct bottom_shm, pixels));
++  shm->magic = BOTTOM_MAGIC;
++  char libs[PATH_MAX * 2];
++  snprintf(libs, sizeof libs, "LD_LIBRARY_PATH=%s", getenv("LD_LIBRARY_PATH") ? getenv("LD_LIBRARY_PATH") : "");
++  setenv("POCKET_MAIN_DISPLAY", getenv("DISPLAY") ? getenv("DISPLAY") : "", 1); // the helper must not use it
++  helperPid = fork();
++  if (helperPid == 0) {
++    prctl(PR_SET_PDEATHSIG, SIGTERM);
++    execl(runner, runner, "--defaults", "--", "/usr/bin/env", libs, self, "--bottom-helper", shmPath, (char *)NULL);
++    _exit(127);
++  }
++  if (helperPid < 0) {
++    munmap(shm, sizeof *shm);
++    shm = NULL;
++    unlink(shmPath);
++    return false;
++  }
++  fprintf(stderr, "Dual screens: Game Mode, bottom screen through %s (helper %d)\n", runner, (int)helperPid);
++  return true;
++}
++static void bottom_helper_stop(void) {
++  if (!shm)
++    return;
++  __atomic_store_n(&shm->quit, 1, __ATOMIC_RELEASE);
++  for (int i = 0; i < 50 && helperPid > 0 && waitpid(helperPid, NULL, WNOHANG) == 0; i++)
++    SDL_Delay(10);
++  if (helperPid > 0 && waitpid(helperPid, NULL, WNOHANG) == 0)
++    kill(helperPid, SIGTERM);
++  munmap(shm, sizeof *shm);
++  shm = NULL;
++  unlink(shmPath);
++}
++
+ int main(int argc, char **argv) {
++  if (argc == 3 && !strcmp(argv[1], "--bottom-helper"))
++    return bottom_helper(argv[2]);
+ #ifdef PD_UWP
+   /* A packaged app has no console and can write nothing beside its exe: DATA (roms, saves, states, host.ini) lives in
+    * the app's local folder, and stderr, where the host says what it is doing, goes to a file there. The cores stay in
+@@ -4712,7 +5338,36 @@ int main(int argc, char **argv) {
+                  (!strcmp(driver, "windows") || !strcmp(driver, "x11") || !strcmp(driver, "wayland") ||
+                   !strcmp(driver, "cocoa"));
+   bool fullscreen = hostSet.fullscreen || getenv("POCKET_FULLSCREEN") != NULL || gamescope;
+-  if (fullscreen && SDL_GetCurrentDisplayMode(0, &display))
++  // Two displays: the larger is the top screen (POCKET_TOP_DISPLAY=n picks it), the other the touch screen.
++  int displays = SDL_GetNumVideoDisplays(), topDisplay = 0, bottomDisplay = -1;
++  const char *dualEnv = getenv("POCKET_DUAL");
++  dual = displays >= 2 && (dualEnv ? !strcmp(dualEnv, "1") : fullscreen);
++  if (dual) {
++    long best = -1;
++    for (int i = 0; i < displays; i++) {
++      SDL_DisplayMode m;
++      if (SDL_GetCurrentDisplayMode(i, &m) == 0 && (long)m.w * m.h > best)
++        best = (long)m.w * m.h, topDisplay = i;
++    }
++    if (getenv("POCKET_TOP_DISPLAY"))
++      topDisplay = atoi(getenv("POCKET_TOP_DISPLAY"));
++    if (topDisplay < 0 || topDisplay >= displays)
++      topDisplay = 0;
++    bottomDisplay = topDisplay == 0 ? 1 : 0;
++    if (getenv("POCKET_BOTTOM_DISPLAY"))
++      bottomDisplay = atoi(getenv("POCKET_BOTTOM_DISPLAY"));
++    if (bottomDisplay < 0 || bottomDisplay >= displays || bottomDisplay == topDisplay)
++      dual = false;
++  }
++  fprintf(stderr, "PokeDaisy build %s\nDisplays: %d\n", PD_THOR_BUILD, displays);
++  for (int i = 0; i < displays; i++) {
++    SDL_Rect b;
++    SDL_GetDisplayBounds(i, &b);
++    fprintf(stderr, "  display %d: %s %dx%d at %d,%d\n", i, SDL_GetDisplayName(i) ? SDL_GetDisplayName(i) : "?", b.w,
++            b.h, b.x, b.y);
++  }
++  const bool oneScreenOnly = displays < 2 && !(dualEnv && !strcmp(dualEnv, "0"));
++  if (fullscreen && SDL_GetCurrentDisplayMode(topDisplay, &display))
+     fullscreen = false;
+   // POCKET_WINDOW=WxH: a window the size of a device's panel, for trying a layout on a desktop.
+   int winW = W, winH = H;
+@@ -4727,7 +5382,9 @@ int main(int argc, char **argv) {
+     window_first_place(winW, winH, &winX, &winY);
+   // On a desktop the fullscreen setting is the desktop's own mode (F11 switches it back and forth); a handheld's
+   // framebuffer and gamescope keep the display mode they always had.
+-  const Uint32 fullFlag = windowedHost ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_FULLSCREEN;
++  const Uint32 fullFlag = windowedHost || dual ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_FULLSCREEN;
++  if (dual) // two screens: the game's window on the top one
++    winX = winY = SDL_WINDOWPOS_CENTERED_DISPLAY(topDisplay);
+   window = SDL_CreateWindow(PD_HOST_NAME, winX, winY, fullscreen ? display.w : winW, fullscreen ? display.h : winH,
+                             fullscreen ? (windowedHost ? fullFlag | SDL_WINDOW_RESIZABLE : fullFlag) : SDL_WINDOW_RESIZABLE);
+   if (window && windowedHost && !fullscreen && !size && hostSet.maximized)
+@@ -4750,6 +5407,30 @@ int main(int argc, char **argv) {
+   SDL_RendererInfo rendererInfo;
+   if (!SDL_GetRendererInfo(renderer, &rendererInfo))
+     fprintf(stderr, "Video backend: %s\n", rendererInfo.name);
++  if (dual) {
++    // The touch display's window: no vsync of its own (the main window's presents pace the game).
++    SDL_Rect b;
++    SDL_GetDisplayBounds(bottomDisplay, &b);
++    window2 = SDL_CreateWindow("PokeDaisy Touch Screen", SDL_WINDOWPOS_CENTERED_DISPLAY(bottomDisplay),
++                               SDL_WINDOWPOS_CENTERED_DISPLAY(bottomDisplay), b.w, b.h,
++                               fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_RESIZABLE);
++    renderer2 = window2 ? SDL_CreateRenderer(window2, -1, 0) : NULL;
++    if (renderer2) {
++      SDL_SetRenderDrawColor(renderer2, 0, 0, 0, 255);
++      present_bottom();
++      SDL_RaiseWindow(window);
++      fprintf(stderr, "Dual screens: display %d (top) and %d (touch)\n", topDisplay, bottomDisplay);
++    } else {
++      fprintf(stderr, "Dual screens off: %s\n", SDL_GetError());
++      if (window2)
++        SDL_DestroyWindow(window2);
++      window2 = NULL;
++      dual = false;
++    }
++  }
++  // Game Mode: one display here, the bottom one behind ArmadaOS's second gamescope.
++  if (!dual && !(dualEnv && !strcmp(dualEnv, "0")) && bottom_helper_start())
++    dual = true;
+ #ifdef _WIN32
+   // The mouse taps the library and the app's own overlays: its cursor stays on screen.
+   SDL_ShowCursor(SDL_ENABLE);
+@@ -4772,6 +5453,8 @@ int main(int argc, char **argv) {
+     if (SDL_IsGameController(i))
+       controller_added(i);
+   SDL_Joystick *js = !controller && rawTrimui && SDL_NumJoysticks() ? SDL_JoystickOpen(0) : NULL;
++  if (oneScreenOnly && !shm && getenv("POCKET_DUAL_HINT"))
++    notice("Only one screen found: the bottom screen needs Desktop Mode");
+   if (rom)
+     run_game(rom, frames, shot, false);
+   else {
+@@ -4957,6 +5640,7 @@ int main(int argc, char **argv) {
+     SDL_DestroyTexture(overlayTexture);
+   if (lcdTexture)
+     SDL_DestroyTexture(lcdTexture);
++  bottom_helper_stop();
+   if (windowedHost)
+     host_save(); // the window's size, place and maximized state, as the player left them
+   web_stop();

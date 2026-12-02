@@ -1,0 +1,67 @@
+#!/bin/bash
+# Builds the PokeDaisy Thor AppImage natively on Linux arm64 (GitHub's ubuntu-24.04-arm runner, or a Thor toolbox).
+#   scripts/build.sh SOURCE_DIR VERSION OUT_DIR
+# SOURCE_DIR: PokeDaisy's source (with submodules) with patches/thor.patch already applied.
+set -euo pipefail
+SRC="$(readlink -f "$1")"; VERSION="$2"; OUT="$(mkdir -p "$3" && readlink -f "$3")"
+KIT="$(dirname "$(readlink -f "$0")")/.."
+WORK="${WORK:-$PWD/work}"; mkdir -p "$WORK"
+JOBS="$(nproc)"
+
+# The CMake project that builds a target, wherever upstream keeps it.
+project_of() { # target name
+  local f
+  # (a Linux one first: the DS core is also built for Windows elsewhere)
+  f=$(grep -rlE "add_(library|executable)\(\s*$1\b" "$SRC" --include=CMakeLists.txt | grep -v third_party |
+      awk '{ print (index($0, "/linux/") ? 0 : 1) "\t" $0 }' | sort | head -1 | cut -f2-)
+  [ -n "$f" ] || { echo "can't find the project that builds $1" >&2; exit 1; }
+  dirname "$f"
+}
+
+# --- SDL2: a fallback copy for systems without one, every backend loaded at run time ---------------
+SDL_PREFIX="$WORK/sdl2"
+if [ ! -f "$SDL_PREFIX/lib/libSDL2-2.0.so.0" ]; then
+  [ -d "$WORK/SDL2" ] || git clone -q --depth 1 -b release-2.30.x https://github.com/libsdl-org/SDL "$WORK/SDL2"
+  cmake -S "$WORK/SDL2" -B "$WORK/sdl-build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$SDL_PREFIX" \
+    -DSDL_STATIC=OFF -DSDL_TEST=OFF -DSDL_X11_SHARED=ON -DSDL_WAYLAND_SHARED=ON -DSDL_PULSEAUDIO_SHARED=ON \
+    -DSDL_PIPEWIRE_SHARED=ON -DSDL_ALSA_SHARED=ON -DSDL_KMSDRM_SHARED=ON -DSDL_JACK=OFF -DSDL_SNDIO=OFF \
+    -DSDL_IBUS=OFF -DSDL_LIBSAMPLERATE=OFF >/dev/null
+  cmake --build "$WORK/sdl-build" -j"$JOBS" >/dev/null
+  cmake --install "$WORK/sdl-build" >/dev/null
+fi
+
+# --- the three cores and the frontend ------------------------------------------------------------
+build() { # target
+  local dir; dir=$(project_of "$1")
+  echo "== $1 (from ${dir#$SRC/})"
+  cmake -S "$dir" -B "$WORK/$1" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_PREFIX_PATH="$SDL_PREFIX" \
+    -DCMAKE_C_FLAGS="-DPD_THOR_BUILD=\\\"$VERSION\\\"" >/dev/null
+  cmake --build "$WORK/$1" --target "$1" -j"$JOBS"
+}
+build pokedaisy_gbc_libretro
+build pokedaisy_gba_libretro
+build pokedaisy_ds_libretro
+build pokedaisy-linux
+
+# --- the AppDir ----------------------------------------------------------------------------------
+APP="$WORK/AppDir"; rm -rf "$APP"
+mkdir -p "$APP/usr/lib/pokedaisy" "$APP/usr/lib/sdl-fallback" "$APP/usr/share/doc/pokedaisy"
+find "$WORK/pokedaisy-linux" -maxdepth 2 -type f -name pokedaisy-linux -exec cp {} "$APP/usr/lib/pokedaisy/" \;
+for c in gbc gba ds; do find "$WORK/pokedaisy_${c}_libretro" -maxdepth 2 -name "pokedaisy_${c}_libretro.so" -exec cp {} "$APP/usr/lib/pokedaisy/" \; ; done
+cp -L "$SDL_PREFIX/lib/libSDL2-2.0.so.0" "$APP/usr/lib/sdl-fallback/"
+strip "$APP"/usr/lib/pokedaisy/* "$APP"/usr/lib/sdl-fallback/*
+ls "$APP/usr/lib/pokedaisy"
+
+cp "$KIT/appimage/AppRun" "$APP/AppRun"; chmod 755 "$APP/AppRun"
+sed -i "s|__BUILD_VERSION__|$VERSION|; s|__REPO__|${GITHUB_REPOSITORY:-christianball123/pokedaisy-thor}|" "$APP/AppRun"
+cp "$KIT/appimage/pokedaisy.desktop" "$APP/"
+icon=$(find "$SRC" -path '*/linux/icon.png' -o -path '*/linux/*/icon.png' | grep -v third_party | head -1)
+cp "$icon" "$APP/pokedaisy.png"; ln -sf pokedaisy.png "$APP/.DirIcon"
+for f in LICENSE NOTICE; do [ -f "$SRC/$f" ] && cp "$SRC/$f" "$APP/usr/share/doc/pokedaisy/"; done
+cp "$WORK/SDL2/LICENSE.txt" "$APP/usr/share/doc/pokedaisy/SDL2-zlib.txt"
+
+# --- the AppImage (static runtime: no libfuse2 needed on the Thor) -------------------------------
+TOOL="$WORK/appimagetool"
+[ -x "$TOOL" ] || { curl -fsSL -o "$TOOL" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$(uname -m).AppImage && chmod +x "$TOOL"; }
+ARCH=$(uname -m) APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --comp zstd --no-appstream "$APP" "$OUT/PokeDaisy-aarch64.AppImage"
+ls -la "$OUT/PokeDaisy-aarch64.AppImage"
