@@ -34,7 +34,7 @@ fi
 build() { # target
   local dir; dir=$(project_of "$1")
   echo "== $1 (from ${dir#$SRC/})"
-  cmake -S "$dir" -B "$WORK/$1" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_PREFIX_PATH="$SDL_PREFIX" \
+  cmake -S "$dir" -B "$WORK/$1" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_PREFIX_PATH="$SDL_PREFIX" -DCMAKE_DISABLE_FIND_PACKAGE_ZLIB=TRUE \
     -DCMAKE_C_FLAGS="-DPD_THOR_BUILD=\\\"$VERSION\\\"" >/dev/null
   cmake --build "$WORK/$1" --target "$1" -j"$JOBS"
 }
