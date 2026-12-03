@@ -43,11 +43,36 @@ build pokedaisy_gba_libretro
 build pokedaisy_ds_libretro
 build pokedaisy-linux
 
+# --- 3DS games: Azahar's libretro core, built from PokeDaisy's own Azahar (third_party/azahar + its patch) -----------
+# Its console-key blob is forced off (PokeDaisy never ships keys): decrypted carts only. OpenGL, like the app's Dolphin.
+AZ="$SRC/third_party/azahar"
+if [ "${PD_NO_3DS:-0}" != 1 ] && [ -f "$AZ/src/citra_libretro/CMakeLists.txt" ]; then
+  echo "== azahar_libretro (3DS)"
+  if [ -f "$SRC/third_party/patches/azahar-pokedaisy.patch" ] &&
+     ! git -C "$AZ" apply --reverse --check "$SRC/third_party/patches/azahar-pokedaisy.patch" 2>/dev/null; then
+    git -C "$AZ" apply "$SRC/third_party/patches/azahar-pokedaisy.patch"
+  fi
+  # A 3DS core that won't build doesn't hold the rest back: the AppImage then ships without 3DS games.
+  if cmake -S "$AZ" -B "$WORK/azahar" -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LIBRETRO=ON \
+       -DENABLE_BUILTIN_KEYBLOB=OFF -DENABLE_VULKAN=OFF -DENABLE_OPENGL=ON -DENABLE_TESTS=OFF \
+       -DCITRA_WARNINGS_AS_ERRORS=OFF -DENABLE_LTO=OFF >"$WORK/azahar-config.log" 2>&1 &&
+     grep -q '^ENABLE_BUILTIN_KEYBLOB:BOOL=OFF' "$WORK/azahar/CMakeCache.txt" &&
+     ninja -C "$WORK/azahar" -j"$JOBS" citra_libretro; then
+    echo "3DS core built"
+  else
+    tail -30 "$WORK/azahar-config.log" || true
+    echo "::warning::The 3DS core didn't build: this AppImage has no 3DS games"
+    rm -rf "$WORK/azahar"
+  fi
+fi
+
 # --- the AppDir ----------------------------------------------------------------------------------
 APP="$WORK/AppDir"; rm -rf "$APP"
 mkdir -p "$APP/usr/lib/pokedaisy" "$APP/usr/lib/sdl-fallback" "$APP/usr/share/doc/pokedaisy"
 find "$WORK/pokedaisy-linux" -maxdepth 2 -type f -name pokedaisy-linux -exec cp {} "$APP/usr/lib/pokedaisy/" \;
 for c in gbc gba ds; do find "$WORK/pokedaisy_${c}_libretro" -maxdepth 2 -name "pokedaisy_${c}_libretro.so" -exec cp {} "$APP/usr/lib/pokedaisy/" \; ; done
+az=$(find "$WORK/azahar" -name 'azahar_libretro.so' 2>/dev/null | head -1)
+[ -n "$az" ] && cp "$az" "$APP/usr/lib/pokedaisy/azahar_libretro.so"
 cp -L "$SDL_PREFIX/lib/libSDL2-2.0.so.0" "$APP/usr/lib/sdl-fallback/"
 strip "$APP"/usr/lib/pokedaisy/* "$APP"/usr/lib/sdl-fallback/*
 ls "$APP/usr/lib/pokedaisy"
@@ -58,6 +83,7 @@ cp "$KIT/appimage/pokedaisy.desktop" "$APP/"
 icon=$(find "$SRC" -path '*/linux/icon.png' -o -path '*/linux/*/icon.png' | grep -v third_party | head -1)
 cp "$icon" "$APP/pokedaisy.png"; ln -sf pokedaisy.png "$APP/.DirIcon"
 for f in LICENSE NOTICE; do [ -f "$SRC/$f" ] && cp "$SRC/$f" "$APP/usr/share/doc/pokedaisy/"; done
+[ -f "$AZ/license.txt" ] && cp "$AZ/license.txt" "$APP/usr/share/doc/pokedaisy/Azahar-GPL-2.0-or-later.txt"
 cp "$WORK/SDL2/LICENSE.txt" "$APP/usr/share/doc/pokedaisy/SDL2-zlib.txt"
 
 # --- the AppImage (static runtime: no libfuse2 needed on the Thor) -------------------------------

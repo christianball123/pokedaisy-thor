@@ -8,6 +8,10 @@ Automatic arm64 AppImage builds of [PokeDaisy](https://gitlab.com/pokedaisy/poke
   bottom screen, worked by touch. DS: the top screen is on the top display and the touch screen is on the bottom one.
   In Game Mode it reaches the bottom screen through ArmadaOS's `armada-run-bottom`.
 - **Max clocks** while a game runs (`./PokeDaisy-aarch64.AppImage --setup-clocks` once, to allow it without a password).
+- **3DS games** (Pokémon X / Y, Omega Ruby / Alpha Sapphire, Sun / Moon, Ultra Sun / Ultra Moon): Azahar's libretro core,
+  built from PokeDaisy's own Azahar with the console-key blob off, so only **decrypted** `.3ds` / `.cci` / `.cxi` play.
+  Top screen on top, touch screen on the bottom display (Game Mode too). No companion for 3DS games: the app's
+  3DS companion only exists in the Android app. `POKEDAISY_3DS_SCALE=1..4` sets the internal resolution (default 2).
 - **Android saves**: `Game.sav` copied from the Android app is picked up and renamed on its own.
 - **Updates itself**: each start checks this repo's releases and installs a newer build in place
   (same file name, so Steam shortcuts keep working). `POKEDAISY_NO_UPDATE=1` skips the check.

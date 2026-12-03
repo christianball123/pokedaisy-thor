@@ -61,7 +61,7 @@ echo "[AppRun] PokeDaisy Thor build $BUILD_VERSION" >> "$LOG"
 # --- ROM folders: add common emulation folders that exist ---------------------------------
 dirs=""
 for base in "$HOME/ROMs" "$HOME/roms" "$HOME/Emulation/roms" "$HOME/Games/roms" /run/media/*/*/ROMs /run/media/*/*/roms /run/media/*/*/Emulation/roms; do
-  for sys in gba gb gbc nds "Game Boy Advance" "Game Boy Color" "Game Boy" "Nintendo DS"; do
+  for sys in gba gb gbc nds 3ds n3ds "Game Boy Advance" "Game Boy Color" "Game Boy" "Nintendo DS" "Nintendo 3DS"; do
     [ -d "$base/$sys" ] && dirs="${dirs:+$dirs:}$base/$sys"
   done
 done
