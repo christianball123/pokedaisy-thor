@@ -28,7 +28,7 @@ fi
 APP="$HERE/usr/lib/pokedaisy"
 
 DATA="${POKEDAISY_DATA:-$HOME/PokeDaisy}"
-mkdir -p "$DATA/roms" "$DATA/saves" "$DATA/states"
+mkdir -p "$DATA/roms" "$DATA/saves" "$DATA/states" "$DATA/import" "$DATA/texture-packs"
 LOG="$DATA/launch.log"
 if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ]; then mv -f "$LOG" "$LOG.old"; fi
 
