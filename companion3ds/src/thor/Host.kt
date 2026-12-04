@@ -136,7 +136,7 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
     private val moveData by lazy { Gen6Moves.load(rom, layout) }
     private val personalData by lazy { Gen6Personal.load(rom, layout) }
     @Volatile private var text: Gen6Text? = null
-    @Volatile var snapshot by mutableStateOf(SnapshotView(connected = true, game = N3dsCart.kindOf(titleId)))
+    var snapshot by mutableStateOf(SnapshotView(connected = true, game = N3dsCart.kindOf(titleId)))
     private var lastView: SnapshotView? = null
     @Volatile private var battle: Gen6Reader.Battle? = null
     private var frames = 0L
@@ -328,7 +328,7 @@ class FileStore(private val file: File) : com.pokedaisy.app.companion.Preference
 
     private fun load(): MutableMap<String, Any?> = runCatching {
         val o = org.json.JSONObject(file.readText())
-        o.keys().asSequence().associateWith { k ->
+        o.keys().asSequence().associateWith<String, Any?> { k ->
             val v = o.get(k)
             when (v) {
                 is org.json.JSONObject -> when (v.optString("t")) {
@@ -381,7 +381,7 @@ class ThorSettings(prefs: com.pokedaisy.app.Prefs, private val rom: File) :
 // ---- the bottom screen --------------------------------------------------------------------------------------------------
 
 class Frames(path: String, val w: Int, val h: Int) {
-    private val buf: MappedByteBuffer = RandomAccessFile(path, "rw").use { f ->
+    private val buf: java.nio.ByteBuffer = RandomAccessFile(path, "rw").use { f ->
         val size = 64L + 2L * w * h * 4
         f.setLength(size)
         f.channel.map(FileChannel.MapMode.READ_WRITE, 0, size)
