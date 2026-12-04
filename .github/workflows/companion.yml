@@ -16,8 +16,14 @@ jobs:
           git clone --depth 1 -b "$(cat kit/patches/BASE)" https://gitlab.com/pokedaisy/pokedaisy.git src
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.14.3' }
+      # Gradle itself, checked against its published SHA-256 (upstream's own wrapper jar is never run).
+      - name: Gradle 8.14.3
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          echo "$(curl -fsSL https://services.gradle.org/distributions/gradle-8.14.3-bin.zip.sha256)  gradle-8.14.3-bin.zip" | sha256sum -c -
+          unzip -q gradle-8.14.3-bin.zip
+          echo "$RUNNER_TEMP/gradle-8.14.3/bin" >> "$GITHUB_PATH"
       - name: Build
         run: SHOTS=1 bash kit/scripts/build_companion.sh src out
       - name: Pictures to ci-shots
