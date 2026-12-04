@@ -348,7 +348,7 @@ index 94e5994..6bb7eff 100644
 -{ global: retro_*; local: *; };
 +{ global: retro_*; pokedaisy_*; local: *; };
 diff --git a/linux/CMakeLists.txt b/linux/CMakeLists.txt
-index f78f70f..1ea75e2 100644
+index f78f70f..f610dbb 100644
 --- a/linux/CMakeLists.txt
 +++ b/linux/CMakeLists.txt
 @@ -52,7 +52,7 @@ string(REGEX MATCH "\"[^\"]+\"" POCKET_VERSION "${POCKET_VERSION_LINE}")
@@ -356,7 +356,7 @@ index f78f70f..1ea75e2 100644
  file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/../app/build.gradle.kts POCKET_BUILD_LINE REGEX "versionCode = [0-9]+")
  string(REGEX MATCH "[0-9]+" POCKET_BUILD "${POCKET_BUILD_LINE}")
 -add_executable(pokedaisy-linux main.c library.c bug_report.c cover_png.c rom_zip.c shared_save.c web.c)
-+add_executable(pokedaisy-linux main.c library.c bug_report.c cover_png.c rom_zip.c shared_save.c web.c n3ds_files.c)
++add_executable(pokedaisy-linux main.c library.c bug_report.c cover_png.c rom_zip.c shared_save.c web.c n3ds_files.c n3ds_game.c)
  if(POCKET_VERSION)
    target_compile_definitions(pokedaisy-linux PRIVATE POCKET_VERSION=${POCKET_VERSION})
  endif()
@@ -615,7 +615,7 @@ index 24f20d1..6f640fe 100644
    if(!stageReady){
      choose_layout();
 diff --git a/linux/main.c b/linux/main.c
-index c0822d0..bb9a698 100644
+index c0822d0..0f7e242 100644
 --- a/linux/main.c
 +++ b/linux/main.c
 @@ -36,7 +36,10 @@
@@ -629,15 +629,16 @@ index c0822d0..bb9a698 100644
  #include <time.h>
  #include <unistd.h>
  #include "pd_fs.h"
-@@ -63,6 +66,7 @@ static void texture_nearest(SDL_Texture *t) {
+@@ -63,6 +66,8 @@ static void texture_nearest(SDL_Texture *t) {
  #include "bug_report.h"
  #include "library.h"
  #include "rom_zip.h"
 +#include "n3ds_files.h"
++#include "n3ds_game.h"
  #include "shared_save.h"
  
  /* The cores' file ending: dlopen'd .so objects on Linux, .dll on Windows. */
-@@ -91,8 +95,49 @@ static void texture_nearest(SDL_Texture *t) {
+@@ -91,8 +96,49 @@ static void texture_nearest(SDL_Texture *t) {
  #define OUT_RATE 48000
  #define MODIFIER_TAP_FRAMES 6 // a tap of the MODIFIER alone reaches the game this long (Game Boy menus miss 1-frame presses)
  
@@ -687,7 +688,7 @@ index c0822d0..bb9a698 100644
  static SDL_AudioDeviceID audio;
  static volatile sig_atomic_t running = 1;
  static int appError;
-@@ -447,6 +492,69 @@ static void pointer_at(int x, int y) {
+@@ -447,6 +493,69 @@ static void pointer_at(int x, int y) {
    pointerX = px < -0x7FFF ? -0x7FFF : px > 0x7FFF ? 0x7FFF : px;
    pointerY = py < -0x7FFF ? -0x7FFF : py > 0x7FFF ? 0x7FFF : py;
  }
@@ -757,7 +758,7 @@ index c0822d0..bb9a698 100644
  static bool audioLost, outputChanged;
  static int key_named(const char *s);
  /* POCKET_KEYS="TICK:KEY[:HOLD],...": presses scripted by loop tick (each events() call), held HOLD ticks (2), for
-@@ -590,8 +698,9 @@ static void events(void) {
+@@ -590,8 +699,9 @@ static void events(void) {
      }
      if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) {
        mouseWindowX = e.button.x, mouseWindowY = e.button.y;
@@ -769,7 +770,7 @@ index c0822d0..bb9a698 100644
        if (pointerHeld) {
          pointerPulse = 1; // a click the core sees even when press and release fall in one frame
          libraryClick = true;
-@@ -609,7 +718,7 @@ static void events(void) {
+@@ -609,7 +719,7 @@ static void events(void) {
  #endif
      if (e.type == SDL_MOUSEMOTION) {
        mouseWindowX = e.motion.x, mouseWindowY = e.motion.y;
@@ -778,7 +779,7 @@ index c0822d0..bb9a698 100644
      }
      if (e.type == SDL_MOUSEWHEEL) {
        int steps = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
-@@ -633,6 +742,25 @@ static void events(void) {
+@@ -633,6 +743,25 @@ static void events(void) {
    }
    script_mouse();
    script_resize();
@@ -804,7 +805,16 @@ index c0822d0..bb9a698 100644
    script_keys();
  }
  /* POCKET_MOUSE="TICK:X:Y[:c],...": where the cursor is (window pixels) from that tick on, ",c" clicking then (",r" a right click), for
-@@ -1347,6 +1475,7 @@ static bool core_open(const char *path) {
+@@ -1113,7 +1242,7 @@ static unsigned hotkeys_held(const int *hotkeys, unsigned modifier, unsigned *la
+   for (int i = 0; i < HK_ACTIONS; i++) {
+     int k = hotkeys[i];
+     // REWIND's button is the game's while REWIND is off (L2 to start with: the core's own buttons may be on it).
+-    if (k < 0 || (i == HK_REWIND && !hostSet.rewind))
++    if (k < 0 || (i == HK_REWIND && !hostSet.rewind && !coreIs3ds))
+       continue;
+     unsigned bit = 1u << k;
+     if (bit == modifier)
+@@ -1347,6 +1476,7 @@ static bool core_open(const char *path) {
    SYM(cheat_reset, "retro_cheat_reset")
    SYM(cheat_set, "retro_cheat_set")
  #undef SYM
@@ -812,7 +822,7 @@ index c0822d0..bb9a698 100644
    return true;
  }
  #ifdef POCKET_PC_GAMES
-@@ -1471,6 +1600,10 @@ static char panelValue[32];
+@@ -1471,6 +1601,10 @@ static char panelValue[32];
  static char windowValue[32];   // the window the picture is drawn in, whatever PANEL preset is held
  static bool optionsChanged;
  static bool coreIsDolphin; // the GameCube / Wii core, loaded for an .iso / .ciso / .rvz
@@ -823,7 +833,7 @@ index c0822d0..bb9a698 100644
  static bool gcGameIsXD;    // the USA XD disc, which has its own 16:9 code; the hack stretches its map transitions
  static bool gcActiveAspect; // the aspect the core was loaded with: XD's own code cannot be undone mid-game
  
-@@ -1530,6 +1663,24 @@ static const char *gc_efb_scale(void) {
+@@ -1530,6 +1664,24 @@ static const char *gc_efb_scale(void) {
    return scale;
  }
  static const char *option_value(const char *key, const char *value) {
@@ -848,7 +858,7 @@ index c0822d0..bb9a698 100644
    if (coreIsDolphin && key) {
      if (!strcmp(key, "dolphin_main_cpu_thread"))
        return "disabled";
-@@ -1715,7 +1866,7 @@ static retro_proc_address_t PD_GLAPI hw_proc_address(const char *name) {
+@@ -1715,7 +1867,7 @@ static retro_proc_address_t PD_GLAPI hw_proc_address(const char *name) {
  }
  static bool hw_render_request(void *data) {
    struct retro_hw_render_callback *cb = data;
@@ -857,7 +867,7 @@ index c0822d0..bb9a698 100644
      return false;
    if (cb->context_type != RETRO_HW_CONTEXT_OPENGL_CORE && cb->context_type != RETRO_HW_CONTEXT_OPENGL)
      return false;
-@@ -1740,6 +1891,9 @@ static bool hw_render_request(void *data) {
+@@ -1740,6 +1892,9 @@ static bool hw_render_request(void *data) {
    return true;
  }
  // The core's frame in its framebuffer, read back and flipped into the host's texture (GL reads bottom-up).
@@ -867,7 +877,7 @@ index c0822d0..bb9a698 100644
  static void hw_frame(int w, int h) {
    if (!glContext || !glFbo || w <= 0 || h <= 0 || !frameTexture)
      return;
-@@ -1766,8 +1920,100 @@ static void hw_frame(int w, int h) {
+@@ -1766,8 +1921,116 @@ static void hw_frame(int w, int h) {
    pgReadPixels(0, 0, w, h, PG_RGBA, PG_UNSIGNED_BYTE, glPixels);
    for (int y = 0; y < h; y++)
      memcpy(glFlipped + (size_t)y * w * 4, glPixels + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
@@ -936,6 +946,7 @@ index c0822d0..bb9a698 100644
 +static bool n3ds_serialize(void *d, size_t n) {
 +  if (glContext)
 +    SDL_GL_MakeCurrent(glWindow, glContext);
++  n3ds_game_camera_restore(); // a state keeps the game's own camera
 +  bool ok = n3dsSerialize(d, n);
 +  hw_upload();
 +  return ok;
@@ -962,15 +973,30 @@ index c0822d0..bb9a698 100644
 +  core.unserialize = n3ds_unserialize;
 +  core.serialize_size = n3ds_serialize_size;
 +}
++static float right_axis(SDL_GameControllerAxis a) {
++  if (!controller)
++    return 0;
++  float v = SDL_GameControllerGetAxis(controller, a) / 32767.0f;
++  return fabsf(v) < 0.12f ? 0 : v > 1 ? 1 : v < -1 ? -1 : v;
++}
 +static void core_run_frame(void) {
 +  if (hwOn && coreIs3ds && glContext)
 +    SDL_GL_MakeCurrent(glWindow, glContext);
 +  core.run();
 +  hw_upload();
++  if (coreIs3ds && !n3ds_game_known())
++    n3ds_game_frame(0, 0, 0); // (the peek only)
++  if (coreIs3ds && n3ds_game_known()) { // the field camera: ZOOM's pull and the right stick, between two frames
++    static Uint64 last;
++    Uint64 now = SDL_GetPerformanceCounter();
++    float dt = last ? (float)((double)(now - last) / SDL_GetPerformanceFrequency()) : 1 / 60.0f;
++    last = now;
++    n3ds_game_frame(dt > 0.1f ? 0.1f : dt, right_axis(SDL_CONTROLLER_AXIS_RIGHTX), -right_axis(SDL_CONTROLLER_AXIS_RIGHTY));
++  }
  }
  static void hw_resize(int w, int h) {
    if (!hwOn || !glContext || w <= 0 || h <= 0)
-@@ -1800,6 +2046,7 @@ static void hw_close(void) {
+@@ -1800,6 +2063,7 @@ static void hw_close(void) {
    memset(&hwRender, 0, sizeof hwRender);
  }
  #else
@@ -978,7 +1004,7 @@ index c0822d0..bb9a698 100644
  static void hw_resize(int w, int h) { (void)w; (void)h; }
  static void hw_close(void) { hwOn = false; }
  #endif
-@@ -1811,6 +2058,15 @@ static void core_log(enum retro_log_level level, const char *fmt, ...) {
+@@ -1811,6 +2075,15 @@ static void core_log(enum retro_log_level level, const char *fmt, ...) {
    vfprintf(stderr, fmt, ap);
    va_end(ap);
  }
@@ -994,7 +1020,7 @@ index c0822d0..bb9a698 100644
  static void frame_texture(void) {
    int w = (int)av.geometry.max_width, h = (int)av.geometry.max_height;
    if (frameTexture && w <= textureW && h <= textureH && pixelFormat == textureFormat && textureHw == hwOn)
-@@ -1851,6 +2107,12 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1851,6 +2124,12 @@ static bool environment(unsigned cmd, void *data) {
      // ASPECT is the companion's own (the app's SETTINGS > SCREEN): auto leaves its file's setting be.
      if (!strcmp(v->key, "pokedaisy_aspect"))
        v->value = "auto";
@@ -1007,7 +1033,7 @@ index c0822d0..bb9a698 100644
  #ifdef POCKET_PC_GAMES
      // mkxp-z: our preload scripts on (their option is "mkxp-z_preload-" + the file name in hex; "pokedaisy_" is
      // 706f6b6564616973795f), threaded audio off (save states and rewind need it off), states up to 512 MB.
-@@ -1912,7 +2174,7 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1912,7 +2191,7 @@ static bool environment(unsigned cmd, void *data) {
    }
    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
      // Only the GameCube / Wii core draws in hardware; the others fill a software frame every frame.
@@ -1016,7 +1042,7 @@ index c0822d0..bb9a698 100644
        return false;
      *(enum retro_hw_context_type *)data = RETRO_HW_CONTEXT_OPENGL_CORE;
      return true;
-@@ -1920,7 +2182,14 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1920,7 +2199,14 @@ static bool environment(unsigned cmd, void *data) {
    case RETRO_ENVIRONMENT_SET_HW_RENDER:
      return hw_render_request(data);
    case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT:
@@ -1032,7 +1058,7 @@ index c0822d0..bb9a698 100644
  #endif
    case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
      *(const char **)data = savesDir;
-@@ -1932,12 +2201,14 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1932,12 +2218,14 @@ static bool environment(unsigned cmd, void *data) {
      // A geometry change keeps the aspect the core announced: Dolphin's widescreen hack's wider picture is reported in
      // the AV info, not in this frame shape (reading it here turned 16:9 back into the 4:3 frame's bars).
      av.geometry = *(const struct retro_game_geometry *)data;
@@ -1047,7 +1073,7 @@ index c0822d0..bb9a698 100644
      coreAspect = coreIsDolphin ? gc_aspect_value() : av.geometry.aspect_ratio;
      if (av.timing.sample_rate > 0)
        srcRate = av.timing.sample_rate; // the audio resampler follows the core's new rate
-@@ -2101,6 +2372,108 @@ static bool environment(unsigned cmd, void *data) {
+@@ -2101,6 +2389,108 @@ static bool environment(unsigned cmd, void *data) {
  }
  
  /* ---- video ---- */
@@ -1156,7 +1182,7 @@ index c0822d0..bb9a698 100644
  static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch) {
    panelActive = panelPending;
    panelPending = false;
-@@ -2129,6 +2502,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+@@ -2129,6 +2519,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
  #endif
        frameW = (int)w;
        frameH = (int)h;
@@ -1167,7 +1193,7 @@ index c0822d0..bb9a698 100644
        return;
      }
    }
-@@ -2140,6 +2517,18 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+@@ -2140,6 +2534,18 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
      fprintf(stderr, "Frame: %ux%u\n", w, h);
    frameW = (int)w;
    frameH = (int)h;
@@ -1186,7 +1212,7 @@ index c0822d0..bb9a698 100644
  }
  #ifdef POCKET_PC_GAMES
  static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch) { video_refresh(data, w, h, pitch); }
-@@ -2151,6 +2540,10 @@ static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch)
+@@ -2151,6 +2557,10 @@ static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch)
  /* The width the core's picture should take at the frame's height. Dolphin's widescreen hack renders 16:9 into its 4:3
   * framebuffer and reports that aspect, so the picture is stretched to it rather than shown in bars. */
  static double frame_pic_width(void) {
@@ -1197,7 +1223,7 @@ index c0822d0..bb9a698 100644
    if (hwOn && coreAspect > 0.1)
      return frameH * coreAspect;
    return frameW;
-@@ -2327,7 +2720,12 @@ static void present_game(const struct pd_menu *menu) {
+@@ -2327,7 +2737,12 @@ static void present_game(const struct pd_menu *menu) {
    SDL_GetRendererOutputSize(renderer, &ow, &oh);
    SDL_RenderClear(renderer);
    frameRect = frame_place(ow, oh);
@@ -1211,7 +1237,7 @@ index c0822d0..bb9a698 100644
      SDL_Rect src = {0, 0, frameW, frameH};
      SDL_FRect dst = {(float)frameRect.x, (float)frameRect.y, (float)frameRect.w, (float)frameRect.h};
      SDL_RenderCopyF(renderer, frameTexture, &src, &dst);
-@@ -2448,6 +2846,8 @@ static void present_game(const struct pd_menu *menu) {
+@@ -2448,6 +2863,8 @@ static void present_game(const struct pd_menu *menu) {
      overlay_draw(false);
    uint64_t t = SDL_GetPerformanceCounter();
    SDL_RenderPresent(renderer);
@@ -1220,7 +1246,32 @@ index c0822d0..bb9a698 100644
    presentMs += (double)(SDL_GetPerformanceCounter() - t) * 1000.0 / SDL_GetPerformanceFrequency();
  }
  static bool capture(const char *path) {
-@@ -2756,7 +3156,8 @@ static bool vsyncPaced;
+@@ -2556,7 +2973,24 @@ static unsigned gameKeys; // this frame's joypad, in RETRO_DEVICE_ID_JOYPAD bits
+ static void input_poll(void) {}
+ /* The sticks, for the cores that want analog (Dolphin's GameCube pad): the controller's own, or the D-pad's direction
+  * when only a keyboard is there, so the arrows walk too. */
++static int16_t analog_raw(unsigned index, unsigned id);
++/* A 3DS game with its field camera mapped (n3ds_game.c): the right stick is the camera's, not the game's, and in X / Y
++ * and Omega Ruby / Alpha Sapphire the circle pad is turned with the camera, so up walks away from it. */
+ static int16_t analog_state(unsigned index, unsigned id) {
++  if (!coreIs3ds || !n3ds_game_known())
++    return analog_raw(index, id);
++  if (index == RETRO_DEVICE_INDEX_ANALOG_RIGHT)
++    return 0;
++  float turn = n3ds_game_turns_pad() ? n3ds_game_stick_turn() : 0;
++  if (index != RETRO_DEVICE_INDEX_ANALOG_LEFT || turn == 0 ||
++      (id != RETRO_DEVICE_ID_ANALOG_X && id != RETRO_DEVICE_ID_ANALOG_Y))
++    return analog_raw(index, id);
++  const double a = -turn * M_PI / 180.0, c = cos(a), sn = sin(a);
++  const double x = analog_raw(index, RETRO_DEVICE_ID_ANALOG_X), y = -(double)analog_raw(index, RETRO_DEVICE_ID_ANALOG_Y);
++  double v = id == RETRO_DEVICE_ID_ANALOG_X ? x * c - y * sn : -(x * sn + y * c);
++  return (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
++}
++static int16_t analog_raw(unsigned index, unsigned id) {
+   bool left = index == RETRO_DEVICE_INDEX_ANALOG_LEFT;
+   bool right = index == RETRO_DEVICE_INDEX_ANALOG_RIGHT;
+   if ((!left && !right) || (id != RETRO_DEVICE_ID_ANALOG_X && id != RETRO_DEVICE_ID_ANALOG_Y))
+@@ -2756,7 +3190,8 @@ static bool vsyncPaced;
  static int screenHz;
  static void pacing_start(double gameHz) {
    SDL_DisplayMode mode = {0};
@@ -1230,7 +1281,7 @@ index c0822d0..bb9a698 100644
    SDL_RendererInfo info;
    vsyncPaced = !getenv("POCKET_NO_VSYNC") && screenHz >= 58 && screenHz <= 62 &&
                 SDL_GetRendererInfo(renderer, &info) == 0 && (info.flags & SDL_RENDERER_PRESENTVSYNC) && gameHz > 0;
-@@ -3009,6 +3410,9 @@ static const char *core_for(const char *path) {
+@@ -3009,6 +3444,9 @@ static const char *core_for(const char *path) {
      return "pokedaisy_gbc_libretro" PD_CORE_EXT;
    if (ext && !strcasecmp(ext, ".nds"))
      return "pokedaisy_ds_libretro" PD_CORE_EXT;
@@ -1240,7 +1291,7 @@ index c0822d0..bb9a698 100644
  #ifdef POCKET_PC_GAMES
    // A PC fan game (Pokemon Essentials on RPG Maker XP): its Game.ini / mkxp.json, or the game folder zipped as .mkxpz.
    const char *base = strrchr(path, '/');
-@@ -3048,6 +3452,24 @@ static bool pokemon_rom(const char *path, const char *name) {
+@@ -3048,6 +3486,24 @@ static bool pokemon_rom(const char *path, const char *name) {
          return true;
      return false;
    }
@@ -1265,7 +1316,7 @@ index c0822d0..bb9a698 100644
    if (!strcasecmp(ext, ".iso") || !strcasecmp(ext, ".gcm")) {
      // A GameCube disc: the DVD magic, then XD's / Colosseum's game code at the header's start. The compressed forms
      // (.ciso, .rvz, .gcz, ...) hold no readable header here: they are listed when their name says Pokemon.
-@@ -3102,7 +3524,36 @@ static void unpacking_notice(void) {
+@@ -3102,7 +3558,36 @@ static void unpacking_notice(void) {
    library_present(NULL);
    libraryBusy = NULL;
  }
@@ -1302,7 +1353,7 @@ index c0822d0..bb9a698 100644
    const char *romPath = path;
    char unzipped[PATH_MAX - 8]; // its name and .sav still fit sav below
    if (rom_zipped(path)) {
-@@ -3141,6 +3592,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3141,6 +3626,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      return;
    }
    coreIsDolphin = !strcmp(coreName, "dolphin_libretro" PD_CORE_EXT);
@@ -1325,7 +1376,7 @@ index c0822d0..bb9a698 100644
    gc_detect_game(path);
    gcActiveAspect = hostSet.gcAspect;
    struct retro_system_info system = {0};
-@@ -3181,6 +3648,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3181,6 +3682,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    } else {
      pd_save_path(savesDir, path, sav, sizeof sav);
      snprintf(backups, sizeof backups, "%s/pokedaisy-backups", savesDir);
@@ -1348,7 +1399,7 @@ index c0822d0..bb9a698 100644
    }
    char ownSave[PATH_MAX * 2], shared[PATH_MAX * 2];
    int share = saveFile || exists(sav) ? 0 : shared_save_path(romPath, name, shared, sizeof shared);
-@@ -3289,7 +3772,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3289,7 +3806,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      hwgl_stop();
  #endif
      dlclose(core.dl);
@@ -1357,15 +1408,22 @@ index c0822d0..bb9a698 100644
      free(rom);
      appError = 1;
      notice("ROM load failed");
-@@ -3304,12 +3787,17 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3304,12 +3821,24 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
  
  #if PD_HW_RENDER
    if (hwOn && hwRender.context_reset) {
 +    if (coreIs3ds)
 +      SDL_GL_MakeCurrent(glWindow, glContext);
      hwRender.context_reset();
-+    if (coreIs3ds)
++    if (coreIs3ds) {
 +      core_wrap_3ds();
++      struct n3ds_mem m = {
++          (size_t (*)(uint32_t, void *, size_t))dlsym(core.dl, "pd_n3ds_read"),
++          (bool (*)(uint32_t, const void *, size_t))dlsym(core.dl, "pd_n3ds_write"),
++          (size_t (*)(uint32_t, char *, size_t))dlsym(core.dl, "pd_n3ds_modules"),
++      };
++      n3ds_game_start(n3ds_title_id(path), &m);
++    }
      fprintf(stderr, "GameCube: hardware rendering (OpenGL)\n");
      fflush(stderr);
    }
@@ -1375,7 +1433,7 @@ index c0822d0..bb9a698 100644
  #ifdef POCKET_PC_GAMES
    if (hwgl_active()) {
      if (!hwgl_start(av.geometry.max_width, av.geometry.max_height)) {
-@@ -3365,10 +3853,11 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3365,10 +3894,11 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    rewindBudget = (size_t)(rewindMB > 0 ? rewindMB : 32) << 20; // a bad value (negative, 0) is the default
    rewindTick = 0;
    // A PC game's state is 512 MB: a step back every other frame can't be kept.
@@ -1389,7 +1447,23 @@ index c0822d0..bb9a698 100644
  #endif
    bool menuOpen = false, leave = false;
    struct pd_menu menu = {0}, hkMenu = {0};
-@@ -3876,12 +4365,12 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3550,7 +4080,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+       notice(state_file(ss, true) ? "State saved" : "State save failed");
+     if (hkFired & (1u << HK_LOAD))
+       notice(!exists(ss) ? "No state saved yet" : state_file(ss, false) ? "State loaded" : "State load failed");
+-    if ((hkFired & (1u << HK_REWIND)) && !hostSet.rewind)
++    if ((hkFired & (1u << HK_REWIND)) && coreIs3ds) { // 3DS: no REWIND, its button is the field camera's ZOOM
++      if (n3ds_game_known()) {
++        char m[40];
++        snprintf(m, sizeof m, "Zoom %.2gx", 1 / n3ds_game_zoom_step());
++        notice(m);
++      } else
++        notice("ZOOM isn't mapped for this game yet");
++    } else if ((hkFired & (1u << HK_REWIND)) && !hostSet.rewind)
+       notice("REWIND is off: turn it on in the menu");
+     int menuClicked = -1;
+     const bool menuFrame = menuOpen; // the frame that closes the menu is still the menu's
+@@ -3876,12 +4413,12 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      if (rewinding) {
        muted = true;
        if (rewind_pop())
@@ -1404,11 +1478,12 @@ index c0822d0..bb9a698 100644
          wheelSteps = 0; // the core has read this frame's notches
          if (modifierPulse && --pulseLeft <= 0) {
            gameKeys &= ~joypad(modifierPulse);
-@@ -3965,13 +4454,16 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3965,13 +4502,17 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    free(sramCopy.data);
    rewind_clear();
    web_clear_frame(); // no companion of this game's stays on the page after it closes
 +  // The 3DS core lets its renderer go in context_destroy (hw_close), which needs the emulated system still there.
++  n3ds_game_stop();
 +  if (coreIs3ds)
 +    hw_close();
    core.unload_game();
@@ -1422,7 +1497,7 @@ index c0822d0..bb9a698 100644
    free(rom);
    if (audio)
      SDL_ClearQueuedAudio(audio);
-@@ -4493,6 +4985,7 @@ static void library_present(struct pd_menu *page) {
+@@ -4493,6 +5034,7 @@ static void library_present(struct pd_menu *page) {
    SDL_RenderClear(renderer);
    pd_canvas_init(&overlay, w, h, overlayPx);
    library_draw(&overlay);
@@ -1430,7 +1505,7 @@ index c0822d0..bb9a698 100644
    if (page) {
      // The KEYBOARD page over the list, the list dimmed behind it as the game list's own windows dim it. The page is
      // drawn at the host menu's own density (320x240) and scaled up whole, so its text is as large as in a game.
-@@ -4631,7 +5124,341 @@ static void exe_dir(const char *argv0) {
+@@ -4631,7 +5173,341 @@ static void exe_dir(const char *argv0) {
  #endif
    snprintf(exeDir, sizeof exeDir, "%s", p);
  }
@@ -1772,7 +1847,7 @@ index c0822d0..bb9a698 100644
  #ifdef PD_UWP
    /* A packaged app has no console and can write nothing beside its exe: DATA (roms, saves, states, host.ini) lives in
     * the app's local folder, and stderr, where the host says what it is doing, goes to a file there. The cores stay in
-@@ -4742,7 +5569,36 @@ int main(int argc, char **argv) {
+@@ -4742,7 +5618,36 @@ int main(int argc, char **argv) {
                   (!strcmp(driver, "windows") || !strcmp(driver, "x11") || !strcmp(driver, "wayland") ||
                    !strcmp(driver, "cocoa"));
    bool fullscreen = hostSet.fullscreen || getenv("POCKET_FULLSCREEN") != NULL || gamescope;
@@ -1810,7 +1885,7 @@ index c0822d0..bb9a698 100644
      fullscreen = false;
    // POCKET_WINDOW=WxH: a window the size of a device's panel, for trying a layout on a desktop.
    int winW = W, winH = H;
-@@ -4757,7 +5613,9 @@ int main(int argc, char **argv) {
+@@ -4757,7 +5662,9 @@ int main(int argc, char **argv) {
      window_first_place(winW, winH, &winX, &winY);
    // On a desktop the fullscreen setting is the desktop's own mode (F11 switches it back and forth); a handheld's
    // framebuffer and gamescope keep the display mode they always had.
@@ -1821,7 +1896,7 @@ index c0822d0..bb9a698 100644
    window = SDL_CreateWindow(PD_HOST_NAME, winX, winY, fullscreen ? display.w : winW, fullscreen ? display.h : winH,
                              fullscreen ? (windowedHost ? fullFlag | SDL_WINDOW_RESIZABLE : fullFlag) : SDL_WINDOW_RESIZABLE);
    if (window && windowedHost && !fullscreen && !size && hostSet.maximized)
-@@ -4780,6 +5638,30 @@ int main(int argc, char **argv) {
+@@ -4780,6 +5687,30 @@ int main(int argc, char **argv) {
    SDL_RendererInfo rendererInfo;
    if (!SDL_GetRendererInfo(renderer, &rendererInfo))
      fprintf(stderr, "Video backend: %s\n", rendererInfo.name);
@@ -1852,7 +1927,7 @@ index c0822d0..bb9a698 100644
  #ifdef _WIN32
    // The mouse taps the library and the app's own overlays: its cursor stays on screen.
    SDL_ShowCursor(SDL_ENABLE);
-@@ -4802,6 +5684,21 @@ int main(int argc, char **argv) {
+@@ -4802,6 +5733,21 @@ int main(int argc, char **argv) {
      if (SDL_IsGameController(i))
        controller_added(i);
    SDL_Joystick *js = !controller && rawTrimui && SDL_NumJoysticks() ? SDL_JoystickOpen(0) : NULL;
@@ -1874,7 +1949,7 @@ index c0822d0..bb9a698 100644
    if (rom)
      run_game(rom, frames, shot, false);
    else {
-@@ -4987,6 +5884,7 @@ int main(int argc, char **argv) {
+@@ -4987,6 +5933,7 @@ int main(int argc, char **argv) {
      SDL_DestroyTexture(overlayTexture);
    if (lcdTexture)
      SDL_DestroyTexture(lcdTexture);
@@ -2274,6 +2349,308 @@ index 0000000..c0ef0b0
 +const char *n3ds_texture_add(const char *azahar, uint64_t tid, const char *packsDir, char *name, size_t nameSize);
 +void n3ds_texture_remove(const char *azahar, uint64_t tid);
 +bool n3ds_has_textures(const char *azahar, uint64_t tid);
++
++#endif
+diff --git a/linux/n3ds_game.c b/linux/n3ds_game.c
+new file mode 100644
+index 0000000..6020afa
+--- /dev/null
++++ b/linux/n3ds_game.c
+@@ -0,0 +1,259 @@
++/* Thor build: a 3DS Pokemon game's field camera, as the Android app's N3dsSession does it (ZOOM pulls the camera back,
++ * the right stick turns and tilts it), with the addresses the app found (Gen6Reader.kt). The game's memory comes from
++ * the core's pd_n3ds_* calls (the Thor build's Azahar patch), between two frames. */
++#include "n3ds_game.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++void n3ds_game_peek(const struct n3ds_mem *m);
++
++struct camera {
++  uint32_t root;
++  int path[3], pathLen;
++  int setupAt, pitch, yaw, distance;
++  bool radians, turnsPad;
++};
++
++struct config {
++  uint32_t zone, staticModule;
++  const char *fieldModule, *battleModule;
++  struct camera cam;
++};
++
++#define CAMERA_SETUP 0x64
++#define CAMERA_DISTANCE 0x1C
++
++static const struct config X_USA = {0x08C6709E, 0x012B6000, "DllField", "DllBattle",
++                                    {0x08C54044, {0xD8, 0x21C, 0xB0C}, 3, CAMERA_SETUP, 0x4, 0x8, CAMERA_DISTANCE, false, true}};
++static const struct config X_LEGACY = {0x08C6709E + 0x10, 0x012BA000, "DllField", "DllBattle",
++                                       {0x08C54044, {0xD8, 0x21C, 0xB0C}, 3, CAMERA_SETUP, 0x4, 0x8, CAMERA_DISTANCE, false, true}};
++static const struct config ORAS_USA = {0x08C6A7B2, 0x01307000, "DllField", "DllBattle",
++                                       {0x08C57660, {0xE8, 0x5C, 0xAF8}, 3, CAMERA_SETUP, 0x4, 0x8, CAMERA_DISTANCE, false, true}};
++static const struct config SM_USA = {0x300019AC, 0x00869000, "FieldRo", "Battle",
++                                     {0x300002A0, {0x2A8}, 1, 0x374, 0x10, 0x14, 0x20, true, false}};
++
++static const struct config *config_for(uint64_t tid) {
++  if ((uint32_t)(tid >> 32) != 0x00040000u)
++    return NULL;
++  switch ((uint32_t)tid) {
++  case 0x00055D00: case 0x00055E00: return &X_USA;      // X, Y: X's addresses
++  case 0x0E4C3100: case 0x0E4C3200: return &X_LEGACY;   // X Legacy, Y Legacy
++  case 0x0011C400: case 0x0011C500: return &ORAS_USA;   // Omega Ruby, Alpha Sapphire
++  case 0x00164800: case 0x00175E00: return &SM_USA;     // Sun, Moon
++  default: return NULL;                                 // Ultra Sun / Ultra Moon: not mapped (the app's neither)
++  }
++}
++
++static const float PULLS[] = {1.0f, 1.35f, 1.75f}; // ZOOM's steps: the camera's distance times these
++#define PULL_COUNT 3
++#define ZOOM_RATE 3.0f      // the factor eases this much a second
++#define YAW_SPEED 90.0f     // degrees a second, the stick fully pushed
++#define PITCH_SPEED 45.0f
++#define YAW_MAX 40.0f       // how far it turns / tilts from the game's angle
++#define PITCH_UP 8.0f
++#define PITCH_DOWN 15.0f
++#define PITCH_LOWEST -75.0f
++#define PITCH_HIGHEST -12.0f
++#define SCENE_FRAMES 6      // the modules read about ten times a second
++#define RESOLVE_FRAMES 30   // the camera's pointers followed again twice a second
++
++static const struct config *cfg;
++static struct n3ds_mem mem;
++static int zoomStep, frame;
++static bool onField, zoomable;
++static uint32_t camSetup;
++static int resolveIn, camZone = -1;
++static float camBase[3], camWritten[3], camShown = 1, yawOff, pitchOff, stickTurn;
++static bool baseSet[3], written[3];
++
++static bool in_heap(uint32_t a) { return (a >= 0x08000000u && a < 0x10000000u) || (a >= 0x30000000u && a < 0x40000000u); }
++
++static bool read32(uint32_t a, uint32_t *v) {
++  unsigned char b[4];
++  if (mem.read(a, b, 4) != 4)
++    return false;
++  *v = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
++  return true;
++}
++
++void n3ds_game_start(uint64_t tid, const struct n3ds_mem *m) {
++  n3ds_game_peek(m);
++  cfg = m && m->read && m->write && m->modules ? config_for(tid) : NULL;
++  if (cfg)
++    mem = *m;
++  zoomStep = 0;
++  frame = 0;
++  onField = zoomable = false;
++  camSetup = 0;
++  resolveIn = 0;
++  camZone = -1;
++  camShown = 1;
++  yawOff = pitchOff = stickTurn = 0;
++  memset(baseSet, 0, sizeof baseSet);
++  memset(written, 0, sizeof written);
++  fprintf(stderr, "3DS: %s\n", cfg ? "field camera mapped (ZOOM, right stick)" : "no field camera for this game");
++}
++
++void n3ds_game_stop(void) { cfg = NULL; }
++bool n3ds_game_known(void) { return cfg != NULL; }
++bool n3ds_game_turns_pad(void) { return cfg && cfg->cam.turnsPad; }
++float n3ds_game_stick_turn(void) { return cfg ? stickTurn : 0; }
++
++float n3ds_game_zoom_step(void) {
++  zoomStep = (zoomStep + 1) % PULL_COUNT;
++  return PULLS[zoomStep];
++}
++
++// The camera's settings: its pointers followed, 0 off the field.
++static uint32_t camera_setup(void) {
++  uint32_t a;
++  if (!read32(cfg->cam.root, &a))
++    return 0;
++  for (int i = 0; i < cfg->cam.pathLen; i++) {
++    if (!in_heap(a) || !read32(a + (uint32_t)cfg->cam.path[i], &a))
++      return 0;
++  }
++  return in_heap(a) ? a + (uint32_t)cfg->cam.setupAt : 0;
++}
++
++static void scene(void) {
++  char mods[2048];
++  size_t n = mem.modules(cfg->staticModule, mods, sizeof mods);
++  bool field = false, battle = false;
++  for (char *line = n ? mods : NULL, *next; line; line = next) {
++    next = strchr(line, '\n');
++    if (next)
++      *next++ = 0;
++    field |= !strcmp(line, cfg->fieldModule);
++    battle |= !strcmp(line, cfg->battleModule);
++  }
++  onField = field;
++  zoomable = field && !battle;
++}
++
++/* POKEDAISY_3DS_PEEK=<hex address>: 16 bytes there written to the log once, two seconds in (finding addresses). */
++static struct n3ds_mem peekMem;
++void n3ds_game_peek(const struct n3ds_mem *m) {
++  static int frames;
++  const char *at = getenv("POKEDAISY_3DS_PEEK");
++  if (m)
++    peekMem = *m, frames = 0;
++  if (!at || !peekMem.read || ++frames != 120)
++    return;
++  unsigned char b[16];
++  uint32_t a = (uint32_t)strtoul(at, NULL, 16);
++  if (peekMem.read(a, b, 16) != 16) {
++    fprintf(stderr, "3DS peek %08x: not mapped\n", a);
++    return;
++  }
++  fprintf(stderr, "3DS peek %08x:", a);
++  for (int i = 0; i < 16; i++)
++    fprintf(stderr, " %02x", b[i]);
++  fprintf(stderr, "\n");
++}
++
++void n3ds_game_frame(float dt, float lookX, float lookY) {
++  n3ds_game_peek(NULL);
++  if (!cfg)
++    return;
++  if (frame++ % SCENE_FRAMES == 0)
++    scene();
++  const struct camera *c = &cfg->cam;
++  if (!camSetup || !zoomable || --resolveIn <= 0) {
++    uint32_t setup = zoomable ? camera_setup() : 0;
++    resolveIn = RESOLVE_FRAMES;
++    if (!setup) {
++      camSetup = 0;
++      stickTurn = 0;
++      return;
++    }
++    camSetup = setup;
++    unsigned char z[2];
++    if (mem.read(cfg->zone, z, 2) == 2) { // another map starts again from the game's own angle
++      int zone = z[0] | z[1] << 8;
++      if (zone != camZone) {
++        if (camZone != -1)
++          yawOff = pitchOff = 0;
++        camZone = zone;
++      }
++    }
++  }
++  const int fields[3] = {c->pitch, c->yaw, c->distance};
++  int lo = fields[0], hi = fields[0];
++  for (int k = 1; k < 3; k++) {
++    lo = fields[k] < lo ? fields[k] : lo;
++    hi = fields[k] > hi ? fields[k] : hi;
++  }
++  unsigned char block[0x40];
++  const int len = hi + 4;
++  if (len > (int)sizeof block || mem.read(camSetup, block, (size_t)len) != (size_t)len)
++    return;
++  const float unit = c->radians ? (float)(180.0 / M_PI) : 1.0f;
++  float values[3];
++  for (int k = 0; k < 3; k++) {
++    float f;
++    memcpy(&f, block + fields[k], 4);
++    values[k] = f * (k == 2 ? 1.0f : unit);
++  }
++  // A distance of 0 or less, or a tilt not looking down: not the setup (memory reused); followed again next frame.
++  if (!(values[2] > 0) || !(values[0] < 0)) {
++    camSetup = 0;
++    resolveIn = 0;
++    return;
++  }
++  for (int k = 0; k < 3; k++)
++    if (!baseSet[k] || !written[k] || values[k] != camWritten[k]) { // another value there: the game's new own one
++      camBase[k] = values[k];
++      baseSet[k] = true;
++    }
++  const float want = zoomable ? PULLS[zoomStep] : 1.0f, step = ZOOM_RATE * dt;
++  camShown = fabsf(want - camShown) <= step ? want : camShown + (want > camShown ? step : -step);
++  const float lx = zoomable ? lookX : 0, ly = zoomable ? lookY : 0;
++  if (lx != 0 || ly != 0) {
++    yawOff = fminf(YAW_MAX, fmaxf(-YAW_MAX, yawOff + lx * YAW_SPEED * dt));
++    pitchOff = fminf(PITCH_UP, fmaxf(-PITCH_DOWN, pitchOff + ly * PITCH_SPEED * dt));
++  }
++  stickTurn = c->turnsPad ? yawOff : 0;
++  float lowest = camBase[0] < PITCH_LOWEST ? camBase[0] : PITCH_LOWEST;
++  float highest = camBase[0] > PITCH_HIGHEST ? camBase[0] : PITCH_HIGHEST;
++  const float targets[3] = {fminf(highest, fmaxf(lowest, camBase[0] + pitchOff)), camBase[1] + yawOff, camBase[2] * camShown};
++  const bool untouched = yawOff == 0 && pitchOff == 0 && camShown == 1;
++  if (untouched && !written[0] && !written[1] && !written[2])
++    return; // the game's own camera, nothing of ours in it: left alone
++  bool change = false;
++  for (int k = 0; k < 3; k++)
++    change |= targets[k] != values[k];
++  if (change) {
++    for (int k = 0; k < 3; k++) {
++      float f = targets[k] / (k == 2 ? 1.0f : unit);
++      memcpy(block + fields[k], &f, 4);
++    }
++    mem.write(camSetup + (uint32_t)lo, block + lo, (size_t)(len - lo)); // one write, the fields between as read
++    for (int k = 0; k < 3; k++) {
++      camWritten[k] = targets[k];
++      written[k] = true;
++    }
++  }
++  if (untouched)
++    memset(written, 0, sizeof written);
++}
++
++void n3ds_game_camera_restore(void) {
++  if (!cfg || !camSetup || !(written[0] || written[1] || written[2]))
++    return;
++  const struct camera *c = &cfg->cam;
++  const int fields[3] = {c->pitch, c->yaw, c->distance};
++  const float unit = c->radians ? (float)(180.0 / M_PI) : 1.0f;
++  for (int k = 0; k < 3; k++) {
++    if (!baseSet[k])
++      return;
++    float f = camBase[k] / (k == 2 ? 1.0f : unit);
++    unsigned char b[4];
++    memcpy(b, &f, 4);
++    mem.write(camSetup + (uint32_t)fields[k], b, 4);
++    camWritten[k] = camBase[k];
++  }
++}
+diff --git a/linux/n3ds_game.h b/linux/n3ds_game.h
+new file mode 100644
+index 0000000..4717759
+--- /dev/null
++++ b/linux/n3ds_game.h
+@@ -0,0 +1,31 @@
++/* Thor build: a 3DS Pokemon game's field camera (ZOOM, the right stick), through the core's memory calls. */
++#ifndef POCKET_N3DS_GAME_H
++#define POCKET_N3DS_GAME_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* The Thor build's Azahar exports these (pd_n3ds_read / _write / _modules). */
++struct n3ds_mem {
++  size_t (*read)(uint32_t addr, void *out, size_t len);
++  bool (*write)(uint32_t addr, const void *data, size_t len);
++  size_t (*modules)(uint32_t root, char *out, size_t size);
++};
++
++/* A game started: [tid] picks its addresses (X / Y, their Legacy hacks, Omega Ruby / Alpha Sapphire, Sun / Moon). */
++void n3ds_game_start(uint64_t tid, const struct n3ds_mem *mem);
++void n3ds_game_stop(void);
++/* The game's camera is mapped: the right stick is the camera's, REWIND's button is ZOOM. */
++bool n3ds_game_known(void);
++/* After each frame: [dt] seconds since the last, the right stick -1..1 (right and up positive). */
++void n3ds_game_frame(float dt, float lookX, float lookY);
++/* ZOOM: the next step (1x, 1.35x, 1.75x); the factor. */
++float n3ds_game_zoom_step(void);
++/* X / Y and ORAS walk the tile grid as it was: the circle pad is turned by the camera's turn (degrees). */
++bool n3ds_game_turns_pad(void);
++float n3ds_game_stick_turn(void);
++/* Before a save state: the game's own camera put back (the next frame puts ours back). */
++void n3ds_game_camera_restore(void);
 +
 +#endif
 diff --git a/linux/rom_zip.c b/linux/rom_zip.c

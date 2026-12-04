@@ -52,6 +52,10 @@ if [ "${PD_NO_3DS:-0}" != 1 ] && [ -f "$AZ/src/citra_libretro/CMakeLists.txt" ];
      ! git -C "$AZ" apply --reverse --check "$SRC/third_party/patches/azahar-pokedaisy.patch" 2>/dev/null; then
     git -C "$AZ" apply "$SRC/third_party/patches/azahar-pokedaisy.patch"
   fi
+  # The Thor build's own: the game's memory for the host's 3DS companion and field camera (pd_n3ds_read & co).
+  if ! git -C "$AZ" apply --reverse --check "$KIT/patches/azahar-thor.patch" 2>/dev/null; then
+    git -C "$AZ" apply "$KIT/patches/azahar-thor.patch"
+  fi
   # A 3DS core that won't build doesn't hold the rest back: the AppImage then ships without 3DS games.
   if cmake -S "$AZ" -B "$WORK/azahar" -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LIBRETRO=ON \
        -DENABLE_BUILTIN_KEYBLOB=OFF -DENABLE_VULKAN=OFF -DENABLE_OPENGL=ON -DENABLE_TESTS=OFF \

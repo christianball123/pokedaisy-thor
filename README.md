@@ -12,6 +12,8 @@ Automatic arm64 AppImage builds of [PokeDaisy](https://gitlab.com/pokedaisy/poke
   built from PokeDaisy's own Azahar with the console-key blob off, so only **decrypted** `.3ds` / `.cci` / `.cxi` play.
   Top screen on top, touch screen on the bottom display (Game Mode too). No companion for 3DS games: the app's
   3DS companion only exists in the Android app. `POKEDAISY_3DS_SCALE=1..4` sets the internal resolution (default 2).
+- **3DS field camera** (X / Y, Omega Ruby / Alpha Sapphire, Sun / Moon, as in the Android app): REWIND's button
+  (L2) is ZOOM (1x, 1.35x, 1.75x), the right stick turns and tilts the camera. Ultra Sun / Ultra Moon aren't mapped.
 - **Android saves**: `Game.sav` copied from the Android app is picked up and renamed on its own.
 - **Updates itself**: each start checks this repo's releases and installs a newer build in place
   (same file name, so Steam shortcuts keep working). `POKEDAISY_NO_UPDATE=1` skips the check.
