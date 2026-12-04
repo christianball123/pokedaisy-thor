@@ -451,7 +451,7 @@ index 24f20d1..6f640fe 100644
    if(!stageReady){
      choose_layout();
 diff --git a/linux/main.c b/linux/main.c
-index c0822d0..c2f0a37 100644
+index c0822d0..3d6c382 100644
 --- a/linux/main.c
 +++ b/linux/main.c
 @@ -36,7 +36,10 @@
@@ -682,17 +682,35 @@ index c0822d0..c2f0a37 100644
      return false;
    if (cb->context_type != RETRO_HW_CONTEXT_OPENGL_CORE && cb->context_type != RETRO_HW_CONTEXT_OPENGL)
      return false;
-@@ -1769,6 +1916,47 @@ static void hw_frame(int w, int h) {
-   SDL_Rect r = {0, 0, w, h};
-   SDL_UpdateTexture(frameTexture, &r, glFlipped, w * 4);
+@@ -1740,6 +1887,9 @@ static bool hw_render_request(void *data) {
+   return true;
  }
+ // The core's frame in its framebuffer, read back and flipped into the host's texture (GL reads bottom-up).
++static int hwUpW, hwUpH; // a read-back frame waiting for its upload
++static uint32_t *bot3ds;  // the 3DS touch screen waiting for the bottom screen
++static int bot3dsW, bot3dsH;
+ static void hw_frame(int w, int h) {
+   if (!glContext || !glFbo || w <= 0 || h <= 0 || !frameTexture)
+     return;
+@@ -1766,8 +1916,66 @@ static void hw_frame(int w, int h) {
+   pgReadPixels(0, 0, w, h, PG_RGBA, PG_UNSIGNED_BYTE, glPixels);
+   for (int y = 0; y < h; y++)
+     memcpy(glFlipped + (size_t)y * w * 4, glPixels + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
+-  SDL_Rect r = {0, 0, w, h};
+-  SDL_UpdateTexture(frameTexture, &r, glFlipped, w * 4);
++  // Uploaded after the core's run (hw_upload): an SDL call here would make SDL's own GL context current while the core
++  // is still inside its frame, and the core then puts its GL state back into SDL's context (the 3DS core does), which
++  // garbles what SDL draws. The host's context goes back to being current for the rest of the core's frame.
++  hwUpW = w;
++  hwUpH = h;
++}
 +/* Two screens, a 3DS game: the read-back frame (glFlipped, RGBA rows top down) is the top screen (400x240 times the scale)
 + * over the touch screen (320x240 times it, at 40,240 times it). The main window shows the top part of frameTexture
 + * (frameW / frameH), the touch screen goes to the bottom screen as XRGB, at most BOTTOM_MAX_W x BOTTOM_MAX_H. */
 +static void bottom_put(const void *data, int w, int h, size_t pitch, bool stage);
 +static void dual3ds_frame(int w, int h) {
-+  static uint32_t *bottom;
 +  static size_t bottomSize;
++  uint32_t *bottom = bot3ds;
 +  const int k = w / 400;
 +  if (!glFlipped || k < 1 || w != 400 * k || h != 480 * k)
 +    return; // not the stacked layout: shown whole
@@ -706,7 +724,7 @@ index c0822d0..c2f0a37 100644
 +    uint32_t *n = realloc(bottom, (size_t)bw * bh * sizeof *n);
 +    if (!n)
 +      return;
-+    bottom = n;
++    bottom = bot3ds = n;
 +    bottomSize = (size_t)bw * bh;
 +  }
 +  for (int y = 0; y < bh; y++) {
@@ -715,10 +733,23 @@ index c0822d0..c2f0a37 100644
 +    for (int x = 0; x < bw; x++, src += 4 * step)
 +      d[x] = (uint32_t)src[0] << 16 | (uint32_t)src[1] << 8 | src[2];
 +  }
-+  const enum retro_pixel_format was = pixelFormat;
-+  pixelFormat = RETRO_PIXEL_FORMAT_XRGB8888; // bottom_put's copy: these are XRGB words
-+  bottom_put(bottom, bw, bh, (size_t)bw * 4, true);
-+  pixelFormat = was;
++  bot3dsW = bw; // shown after the core's run (hw_upload), like the top
++  bot3dsH = bh;
++}
++// After the core's run: the frame it gave goes to the screens, SDL's context in use again.
++static void hw_upload(void) {
++  if (hwUpW > 0 && frameTexture) {
++    SDL_Rect r = {0, 0, hwUpW, hwUpH};
++    SDL_UpdateTexture(frameTexture, &r, glFlipped, hwUpW * 4);
++  }
++  hwUpW = hwUpH = 0;
++  if (bot3dsW > 0 && bot3ds && dual3ds) {
++    const enum retro_pixel_format was = pixelFormat;
++    pixelFormat = RETRO_PIXEL_FORMAT_XRGB8888; // bottom_put's copy: these are XRGB words
++    bottom_put(bot3ds, bot3dsW, bot3dsH, (size_t)bot3dsW * 4, true);
++    pixelFormat = was;
++  }
++  bot3dsW = bot3dsH = 0;
 +}
 +/* A frame of the core. The 3DS core draws with whatever GL context is current and never makes its own current (its
 + * window's MakeCurrent does nothing): the host's SDL renderer has used its own since, so the core's is made current. */
@@ -726,11 +757,11 @@ index c0822d0..c2f0a37 100644
 +  if (hwOn && coreIs3ds && glContext)
 +    SDL_GL_MakeCurrent(glWindow, glContext);
 +  core.run();
-+}
++  hw_upload();
+ }
  static void hw_resize(int w, int h) {
    if (!hwOn || !glContext || w <= 0 || h <= 0)
-     return;
-@@ -1800,6 +1988,7 @@ static void hw_close(void) {
+@@ -1800,6 +2008,7 @@ static void hw_close(void) {
    memset(&hwRender, 0, sizeof hwRender);
  }
  #else
@@ -738,7 +769,23 @@ index c0822d0..c2f0a37 100644
  static void hw_resize(int w, int h) { (void)w; (void)h; }
  static void hw_close(void) { hwOn = false; }
  #endif
-@@ -1851,6 +2040,12 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1811,6 +2020,15 @@ static void core_log(enum retro_log_level level, const char *fmt, ...) {
+   vfprintf(stderr, fmt, ap);
+   va_end(ap);
+ }
++// The 3DS core announces room for 10x its screens (7200x4800): this host runs it at 1x to 4x of its 400x480 layout.
++static void av_fit(void) {
++  if (!coreIs3ds)
++    return;
++  if (av.geometry.max_width > 400 * 4)
++    av.geometry.max_width = 400 * 4;
++  if (av.geometry.max_height > 480 * 4)
++    av.geometry.max_height = 480 * 4;
++}
+ static void frame_texture(void) {
+   int w = (int)av.geometry.max_width, h = (int)av.geometry.max_height;
+   if (frameTexture && w <= textureW && h <= textureH && pixelFormat == textureFormat && textureHw == hwOn)
+@@ -1851,6 +2069,12 @@ static bool environment(unsigned cmd, void *data) {
      // ASPECT is the companion's own (the app's SETTINGS > SCREEN): auto leaves its file's setting be.
      if (!strcmp(v->key, "pokedaisy_aspect"))
        v->value = "auto";
@@ -751,7 +798,7 @@ index c0822d0..c2f0a37 100644
  #ifdef POCKET_PC_GAMES
      // mkxp-z: our preload scripts on (their option is "mkxp-z_preload-" + the file name in hex; "pokedaisy_" is
      // 706f6b6564616973795f), threaded audio off (save states and rewind need it off), states up to 512 MB.
-@@ -1912,7 +2107,7 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1912,7 +2136,7 @@ static bool environment(unsigned cmd, void *data) {
    }
    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
      // Only the GameCube / Wii core draws in hardware; the others fill a software frame every frame.
@@ -760,7 +807,7 @@ index c0822d0..c2f0a37 100644
        return false;
      *(enum retro_hw_context_type *)data = RETRO_HW_CONTEXT_OPENGL_CORE;
      return true;
-@@ -1920,7 +2115,14 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1920,7 +2144,14 @@ static bool environment(unsigned cmd, void *data) {
    case RETRO_ENVIRONMENT_SET_HW_RENDER:
      return hw_render_request(data);
    case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT:
@@ -776,7 +823,22 @@ index c0822d0..c2f0a37 100644
  #endif
    case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
      *(const char **)data = savesDir;
-@@ -2101,6 +2303,108 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1932,12 +2163,14 @@ static bool environment(unsigned cmd, void *data) {
+     // A geometry change keeps the aspect the core announced: Dolphin's widescreen hack's wider picture is reported in
+     // the AV info, not in this frame shape (reading it here turned 16:9 back into the 4:3 frame's bars).
+     av.geometry = *(const struct retro_game_geometry *)data;
++    av_fit();
+     if (renderer)
+       frame_texture();
+     hw_resize((int)av.geometry.max_width, (int)av.geometry.max_height);
+     return true;
+   case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+     av = *(const struct retro_system_av_info *)data;
++    av_fit();
+     coreAspect = coreIsDolphin ? gc_aspect_value() : av.geometry.aspect_ratio;
+     if (av.timing.sample_rate > 0)
+       srcRate = av.timing.sample_rate; // the audio resampler follows the core's new rate
+@@ -2101,6 +2334,108 @@ static bool environment(unsigned cmd, void *data) {
  }
  
  /* ---- video ---- */
@@ -885,7 +947,7 @@ index c0822d0..c2f0a37 100644
  static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch) {
    panelActive = panelPending;
    panelPending = false;
-@@ -2129,6 +2433,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+@@ -2129,6 +2464,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
  #endif
        frameW = (int)w;
        frameH = (int)h;
@@ -896,7 +958,7 @@ index c0822d0..c2f0a37 100644
        return;
      }
    }
-@@ -2140,6 +2448,18 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+@@ -2140,6 +2479,18 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
      fprintf(stderr, "Frame: %ux%u\n", w, h);
    frameW = (int)w;
    frameH = (int)h;
@@ -915,7 +977,7 @@ index c0822d0..c2f0a37 100644
  }
  #ifdef POCKET_PC_GAMES
  static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch) { video_refresh(data, w, h, pitch); }
-@@ -2327,7 +2647,12 @@ static void present_game(const struct pd_menu *menu) {
+@@ -2327,7 +2678,12 @@ static void present_game(const struct pd_menu *menu) {
    SDL_GetRendererOutputSize(renderer, &ow, &oh);
    SDL_RenderClear(renderer);
    frameRect = frame_place(ow, oh);
@@ -929,7 +991,7 @@ index c0822d0..c2f0a37 100644
      SDL_Rect src = {0, 0, frameW, frameH};
      SDL_FRect dst = {(float)frameRect.x, (float)frameRect.y, (float)frameRect.w, (float)frameRect.h};
      SDL_RenderCopyF(renderer, frameTexture, &src, &dst);
-@@ -2448,6 +2773,8 @@ static void present_game(const struct pd_menu *menu) {
+@@ -2448,6 +2804,8 @@ static void present_game(const struct pd_menu *menu) {
      overlay_draw(false);
    uint64_t t = SDL_GetPerformanceCounter();
    SDL_RenderPresent(renderer);
@@ -938,7 +1000,7 @@ index c0822d0..c2f0a37 100644
    presentMs += (double)(SDL_GetPerformanceCounter() - t) * 1000.0 / SDL_GetPerformanceFrequency();
  }
  static bool capture(const char *path) {
-@@ -2756,7 +3083,8 @@ static bool vsyncPaced;
+@@ -2756,7 +3114,8 @@ static bool vsyncPaced;
  static int screenHz;
  static void pacing_start(double gameHz) {
    SDL_DisplayMode mode = {0};
@@ -948,7 +1010,7 @@ index c0822d0..c2f0a37 100644
    SDL_RendererInfo info;
    vsyncPaced = !getenv("POCKET_NO_VSYNC") && screenHz >= 58 && screenHz <= 62 &&
                 SDL_GetRendererInfo(renderer, &info) == 0 && (info.flags & SDL_RENDERER_PRESENTVSYNC) && gameHz > 0;
-@@ -3009,6 +3337,9 @@ static const char *core_for(const char *path) {
+@@ -3009,6 +3368,9 @@ static const char *core_for(const char *path) {
      return "pokedaisy_gbc_libretro" PD_CORE_EXT;
    if (ext && !strcasecmp(ext, ".nds"))
      return "pokedaisy_ds_libretro" PD_CORE_EXT;
@@ -958,7 +1020,7 @@ index c0822d0..c2f0a37 100644
  #ifdef POCKET_PC_GAMES
    // A PC fan game (Pokemon Essentials on RPG Maker XP): its Game.ini / mkxp.json, or the game folder zipped as .mkxpz.
    const char *base = strrchr(path, '/');
-@@ -3048,6 +3379,24 @@ static bool pokemon_rom(const char *path, const char *name) {
+@@ -3048,6 +3410,24 @@ static bool pokemon_rom(const char *path, const char *name) {
          return true;
      return false;
    }
@@ -983,7 +1045,7 @@ index c0822d0..c2f0a37 100644
    if (!strcasecmp(ext, ".iso") || !strcasecmp(ext, ".gcm")) {
      // A GameCube disc: the DVD magic, then XD's / Colosseum's game code at the header's start. The compressed forms
      // (.ciso, .rvz, .gcz, ...) hold no readable header here: they are listed when their name says Pokemon.
-@@ -3102,7 +3451,36 @@ static void unpacking_notice(void) {
+@@ -3102,7 +3482,36 @@ static void unpacking_notice(void) {
    library_present(NULL);
    libraryBusy = NULL;
  }
@@ -1020,7 +1082,7 @@ index c0822d0..c2f0a37 100644
    const char *romPath = path;
    char unzipped[PATH_MAX - 8]; // its name and .sav still fit sav below
    if (rom_zipped(path)) {
-@@ -3141,6 +3519,9 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3141,6 +3550,9 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      return;
    }
    coreIsDolphin = !strcmp(coreName, "dolphin_libretro" PD_CORE_EXT);
@@ -1030,7 +1092,7 @@ index c0822d0..c2f0a37 100644
    gc_detect_game(path);
    gcActiveAspect = hostSet.gcAspect;
    struct retro_system_info system = {0};
-@@ -3181,6 +3562,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3181,6 +3593,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    } else {
      pd_save_path(savesDir, path, sav, sizeof sav);
      snprintf(backups, sizeof backups, "%s/pokedaisy-backups", savesDir);
@@ -1053,7 +1115,7 @@ index c0822d0..c2f0a37 100644
    }
    char ownSave[PATH_MAX * 2], shared[PATH_MAX * 2];
    int share = saveFile || exists(sav) ? 0 : shared_save_path(romPath, name, shared, sizeof shared);
-@@ -3289,7 +3686,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3289,7 +3717,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      hwgl_stop();
  #endif
      dlclose(core.dl);
@@ -1062,7 +1124,7 @@ index c0822d0..c2f0a37 100644
      free(rom);
      appError = 1;
      notice("ROM load failed");
-@@ -3304,6 +3701,8 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3304,12 +3732,15 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
  
  #if PD_HW_RENDER
    if (hwOn && hwRender.context_reset) {
@@ -1071,7 +1133,14 @@ index c0822d0..c2f0a37 100644
      hwRender.context_reset();
      fprintf(stderr, "GameCube: hardware rendering (OpenGL)\n");
      fflush(stderr);
-@@ -3876,12 +4275,12 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+   }
+ #endif
+   core.get_system_av_info(&av);
++  av_fit();
+ #ifdef POCKET_PC_GAMES
+   if (hwgl_active()) {
+     if (!hwgl_start(av.geometry.max_width, av.geometry.max_height)) {
+@@ -3876,12 +4307,12 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      if (rewinding) {
        muted = true;
        if (rewind_pop())
@@ -1086,7 +1155,7 @@ index c0822d0..c2f0a37 100644
          wheelSteps = 0; // the core has read this frame's notches
          if (modifierPulse && --pulseLeft <= 0) {
            gameKeys &= ~joypad(modifierPulse);
-@@ -3965,13 +4364,16 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3965,13 +4396,16 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    free(sramCopy.data);
    rewind_clear();
    web_clear_frame(); // no companion of this game's stays on the page after it closes
@@ -1104,7 +1173,7 @@ index c0822d0..c2f0a37 100644
    free(rom);
    if (audio)
      SDL_ClearQueuedAudio(audio);
-@@ -4631,7 +5033,341 @@ static void exe_dir(const char *argv0) {
+@@ -4631,7 +5065,341 @@ static void exe_dir(const char *argv0) {
  #endif
    snprintf(exeDir, sizeof exeDir, "%s", p);
  }
@@ -1446,7 +1515,7 @@ index c0822d0..c2f0a37 100644
  #ifdef PD_UWP
    /* A packaged app has no console and can write nothing beside its exe: DATA (roms, saves, states, host.ini) lives in
     * the app's local folder, and stderr, where the host says what it is doing, goes to a file there. The cores stay in
-@@ -4742,7 +5478,36 @@ int main(int argc, char **argv) {
+@@ -4742,7 +5510,36 @@ int main(int argc, char **argv) {
                   (!strcmp(driver, "windows") || !strcmp(driver, "x11") || !strcmp(driver, "wayland") ||
                    !strcmp(driver, "cocoa"));
    bool fullscreen = hostSet.fullscreen || getenv("POCKET_FULLSCREEN") != NULL || gamescope;
@@ -1484,7 +1553,7 @@ index c0822d0..c2f0a37 100644
      fullscreen = false;
    // POCKET_WINDOW=WxH: a window the size of a device's panel, for trying a layout on a desktop.
    int winW = W, winH = H;
-@@ -4757,7 +5522,9 @@ int main(int argc, char **argv) {
+@@ -4757,7 +5554,9 @@ int main(int argc, char **argv) {
      window_first_place(winW, winH, &winX, &winY);
    // On a desktop the fullscreen setting is the desktop's own mode (F11 switches it back and forth); a handheld's
    // framebuffer and gamescope keep the display mode they always had.
@@ -1495,7 +1564,7 @@ index c0822d0..c2f0a37 100644
    window = SDL_CreateWindow(PD_HOST_NAME, winX, winY, fullscreen ? display.w : winW, fullscreen ? display.h : winH,
                              fullscreen ? (windowedHost ? fullFlag | SDL_WINDOW_RESIZABLE : fullFlag) : SDL_WINDOW_RESIZABLE);
    if (window && windowedHost && !fullscreen && !size && hostSet.maximized)
-@@ -4780,6 +5547,30 @@ int main(int argc, char **argv) {
+@@ -4780,6 +5579,30 @@ int main(int argc, char **argv) {
    SDL_RendererInfo rendererInfo;
    if (!SDL_GetRendererInfo(renderer, &rendererInfo))
      fprintf(stderr, "Video backend: %s\n", rendererInfo.name);
@@ -1526,7 +1595,7 @@ index c0822d0..c2f0a37 100644
  #ifdef _WIN32
    // The mouse taps the library and the app's own overlays: its cursor stays on screen.
    SDL_ShowCursor(SDL_ENABLE);
-@@ -4802,6 +5593,8 @@ int main(int argc, char **argv) {
+@@ -4802,6 +5625,8 @@ int main(int argc, char **argv) {
      if (SDL_IsGameController(i))
        controller_added(i);
    SDL_Joystick *js = !controller && rawTrimui && SDL_NumJoysticks() ? SDL_JoystickOpen(0) : NULL;
@@ -1535,7 +1604,7 @@ index c0822d0..c2f0a37 100644
    if (rom)
      run_game(rom, frames, shot, false);
    else {
-@@ -4987,6 +5780,7 @@ int main(int argc, char **argv) {
+@@ -4987,6 +5812,7 @@ int main(int argc, char **argv) {
      SDL_DestroyTexture(overlayTexture);
    if (lcdTexture)
      SDL_DestroyTexture(lcdTexture);
