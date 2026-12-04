@@ -48,5 +48,5 @@ fi
 
 # A Java of its own, only the modules Compose Desktop needs.
 jlink --add-modules java.base,java.desktop,java.logging,java.management,java.naming,java.net.http,java.prefs,java.sql,java.xml,jdk.unsupported,jdk.crypto.ec,jdk.zipfs \
-  --strip-debug --no-man-pages --no-header-files --compress=zip-6 --output "$OUT/jre"
+  --strip-debug --no-man-pages --no-header-files --compress=2 --output "$OUT/jre"
 du -sh "$OUT/lib" "$OUT/jre"

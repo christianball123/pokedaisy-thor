@@ -78,7 +78,16 @@ for c in gbc gba ds; do find "$WORK/pokedaisy_${c}_libretro" -maxdepth 2 -name "
 az=$(find "$WORK/azahar" -name 'azahar_libretro.so' 2>/dev/null | head -1)
 [ -n "$az" ] && cp "$az" "$APP/usr/lib/pokedaisy/azahar_libretro.so"
 cp -L "$SDL_PREFIX/lib/libSDL2-2.0.so.0" "$APP/usr/lib/sdl-fallback/"
-strip "$APP"/usr/lib/pokedaisy/* "$APP"/usr/lib/sdl-fallback/*
+strip "$APP"/usr/lib/pokedaisy/*.so "$APP"/usr/lib/pokedaisy/pokedaisy-linux "$APP"/usr/lib/sdl-fallback/* 2>/dev/null || true
+# The Android app's own 3DS companion (companion3ds/, a Java process): optional, the AppImage builds without it.
+if [ -f "$APP/usr/lib/pokedaisy/azahar_libretro.so" ] && command -v jlink >/dev/null && [ "${PD_NO_COMPANION:-0}" != 1 ]; then
+  echo "== 3DS companion"
+  if bash "$KIT/scripts/build_companion.sh" "$SRC" "$WORK/companion3ds"; then
+    cp -r "$WORK/companion3ds" "$APP/usr/lib/pokedaisy/companion3ds"
+  else
+    echo "::warning::the 3DS companion didn't build: this AppImage ships without it"
+  fi
+fi
 ls "$APP/usr/lib/pokedaisy"
 
 cp "$KIT/appimage/AppRun" "$APP/AppRun"; chmod 755 "$APP/AppRun"

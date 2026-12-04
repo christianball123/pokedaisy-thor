@@ -404,7 +404,6 @@ class Frames(path: String, val w: Int, val h: Int) {
 
 /** CI's check (no game, no frontend): the bottom screen with the preview's party, as PNGs in [dir]. */
 fun shots(dir: File) {
-    System.setProperty("flagsOff", "true")
     render.installPreviewHosts()
     dir.mkdirs()
     val snap = render.snapshot().copy(game = com.pokedaisy.app.companion.data.GameKind.POKEMON_X)
@@ -433,8 +432,7 @@ fun main(args: Array<String>) {
     val titleId = java.lang.Long.parseUnsignedLong(args[1], 16)
     val w = args.getOrNull(3)?.toIntOrNull() ?: 1240
     val h = args.getOrNull(4)?.toIntOrNull() ?: 1080
-    // As players have the app now (not the next release's batches): render/Main.kt's -PflagsOff=true.
-    System.setProperty("flagsOff", "true")
+    // The release's feature batches, all on in 1.7.0 (FeatureFlags.applyBatches: every FEATURE_* default true).
     render.installPreviewHosts()
     Link.start()
     val appFiles = android.content.Context().filesDir
