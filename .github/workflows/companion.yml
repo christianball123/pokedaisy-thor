@@ -1,0 +1,34 @@
+# The 3DS companion host alone, quickly: built from the PokeDaisy version in patches/BASE and its pictures pushed to the
+# ci-shots branch, to check it before the AppImage build takes it.
+name: companion
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  companion:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: kit }
+      - name: PokeDaisy source
+        run: |
+          git clone --depth 1 -b "$(cat kit/patches/BASE)" https://gitlab.com/pokedaisy/pokedaisy.git src
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.14.3' }
+      - name: Build
+        run: SHOTS=1 bash kit/scripts/build_companion.sh src out
+      - name: Pictures to ci-shots
+        if: always()
+        run: |
+          [ -d out/shots ] || exit 0
+          cd kit
+          git config user.name ci; git config user.email ci@users.noreply.github.com
+          git checkout --orphan ci-shots
+          git rm -rfq .
+          cp ../out/shots/*.png .
+          git add *.png
+          git commit -qm "companion shots $GITHUB_RUN_ID"
+          git push -f origin ci-shots
