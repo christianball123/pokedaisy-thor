@@ -451,7 +451,7 @@ index 24f20d1..6f640fe 100644
    if(!stageReady){
      choose_layout();
 diff --git a/linux/main.c b/linux/main.c
-index c0822d0..6703490 100644
+index c0822d0..b9496e8 100644
 --- a/linux/main.c
 +++ b/linux/main.c
 @@ -36,7 +36,10 @@
@@ -1223,7 +1223,15 @@ index c0822d0..6703490 100644
    free(rom);
    if (audio)
      SDL_ClearQueuedAudio(audio);
-@@ -4631,7 +5102,341 @@ static void exe_dir(const char *argv0) {
+@@ -4493,6 +4964,7 @@ static void library_present(struct pd_menu *page) {
+   SDL_RenderClear(renderer);
+   pd_canvas_init(&overlay, w, h, overlayPx);
+   library_draw(&overlay);
++  overlay_notice(); // e.g. the Thor build's "Updated to ..." at start
+   if (page) {
+     // The KEYBOARD page over the list, the list dimmed behind it as the game list's own windows dim it. The page is
+     // drawn at the host menu's own density (320x240) and scaled up whole, so its text is as large as in a game.
+@@ -4631,7 +5103,341 @@ static void exe_dir(const char *argv0) {
  #endif
    snprintf(exeDir, sizeof exeDir, "%s", p);
  }
@@ -1565,7 +1573,7 @@ index c0822d0..6703490 100644
  #ifdef PD_UWP
    /* A packaged app has no console and can write nothing beside its exe: DATA (roms, saves, states, host.ini) lives in
     * the app's local folder, and stderr, where the host says what it is doing, goes to a file there. The cores stay in
-@@ -4742,7 +5547,36 @@ int main(int argc, char **argv) {
+@@ -4742,7 +5548,36 @@ int main(int argc, char **argv) {
                   (!strcmp(driver, "windows") || !strcmp(driver, "x11") || !strcmp(driver, "wayland") ||
                    !strcmp(driver, "cocoa"));
    bool fullscreen = hostSet.fullscreen || getenv("POCKET_FULLSCREEN") != NULL || gamescope;
@@ -1603,7 +1611,7 @@ index c0822d0..6703490 100644
      fullscreen = false;
    // POCKET_WINDOW=WxH: a window the size of a device's panel, for trying a layout on a desktop.
    int winW = W, winH = H;
-@@ -4757,7 +5591,9 @@ int main(int argc, char **argv) {
+@@ -4757,7 +5592,9 @@ int main(int argc, char **argv) {
      window_first_place(winW, winH, &winX, &winY);
    // On a desktop the fullscreen setting is the desktop's own mode (F11 switches it back and forth); a handheld's
    // framebuffer and gamescope keep the display mode they always had.
@@ -1614,7 +1622,7 @@ index c0822d0..6703490 100644
    window = SDL_CreateWindow(PD_HOST_NAME, winX, winY, fullscreen ? display.w : winW, fullscreen ? display.h : winH,
                              fullscreen ? (windowedHost ? fullFlag | SDL_WINDOW_RESIZABLE : fullFlag) : SDL_WINDOW_RESIZABLE);
    if (window && windowedHost && !fullscreen && !size && hostSet.maximized)
-@@ -4780,6 +5616,30 @@ int main(int argc, char **argv) {
+@@ -4780,6 +5617,30 @@ int main(int argc, char **argv) {
    SDL_RendererInfo rendererInfo;
    if (!SDL_GetRendererInfo(renderer, &rendererInfo))
      fprintf(stderr, "Video backend: %s\n", rendererInfo.name);
@@ -1645,16 +1653,29 @@ index c0822d0..6703490 100644
  #ifdef _WIN32
    // The mouse taps the library and the app's own overlays: its cursor stays on screen.
    SDL_ShowCursor(SDL_ENABLE);
-@@ -4802,6 +5662,8 @@ int main(int argc, char **argv) {
+@@ -4802,6 +5663,21 @@ int main(int argc, char **argv) {
      if (SDL_IsGameController(i))
        controller_added(i);
    SDL_Joystick *js = !controller && rawTrimui && SDL_NumJoysticks() ? SDL_JoystickOpen(0) : NULL;
 +  if (oneScreenOnly && !shm && getenv("POCKET_DUAL_HINT"))
 +    notice("Only one screen found: the bottom screen needs Desktop Mode");
++  // The Thor AppImage updates itself before it starts (AppRun): what happened is shown for a few seconds.
++  const char *upd = getenv("POKEDAISY_UPDATED"), *updFail = getenv("POKEDAISY_UPDATE_FAILED");
++  if (upd && *upd) {
++    char m[160];
++    snprintf(m, sizeof m, "Updated to %s", upd);
++    notice(m);
++    messageUntil = SDL_GetTicks() + 8000;
++  } else if (updFail && *updFail) {
++    char m[160];
++    snprintf(m, sizeof m, "Update to %s failed: no internet? This version started", updFail);
++    notice(m);
++    messageUntil = SDL_GetTicks() + 8000;
++  }
    if (rom)
      run_game(rom, frames, shot, false);
    else {
-@@ -4987,6 +5849,7 @@ int main(int argc, char **argv) {
+@@ -4987,6 +5863,7 @@ int main(int argc, char **argv) {
      SDL_DestroyTexture(overlayTexture);
    if (lcdTexture)
      SDL_DestroyTexture(lcdTexture);
