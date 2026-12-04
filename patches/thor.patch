@@ -348,7 +348,7 @@ index 94e5994..6bb7eff 100644
 -{ global: retro_*; local: *; };
 +{ global: retro_*; pokedaisy_*; local: *; };
 diff --git a/linux/CMakeLists.txt b/linux/CMakeLists.txt
-index f78f70f..f610dbb 100644
+index f78f70f..af6736a 100644
 --- a/linux/CMakeLists.txt
 +++ b/linux/CMakeLists.txt
 @@ -52,7 +52,7 @@ string(REGEX MATCH "\"[^\"]+\"" POCKET_VERSION "${POCKET_VERSION_LINE}")
@@ -356,7 +356,7 @@ index f78f70f..f610dbb 100644
  file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/../app/build.gradle.kts POCKET_BUILD_LINE REGEX "versionCode = [0-9]+")
  string(REGEX MATCH "[0-9]+" POCKET_BUILD "${POCKET_BUILD_LINE}")
 -add_executable(pokedaisy-linux main.c library.c bug_report.c cover_png.c rom_zip.c shared_save.c web.c)
-+add_executable(pokedaisy-linux main.c library.c bug_report.c cover_png.c rom_zip.c shared_save.c web.c n3ds_files.c n3ds_game.c)
++add_executable(pokedaisy-linux main.c library.c bug_report.c cover_png.c rom_zip.c shared_save.c web.c n3ds_files.c n3ds_game.c n3ds_companion.c)
  if(POCKET_VERSION)
    target_compile_definitions(pokedaisy-linux PRIVATE POCKET_VERSION=${POCKET_VERSION})
  endif()
@@ -615,7 +615,7 @@ index 24f20d1..6f640fe 100644
    if(!stageReady){
      choose_layout();
 diff --git a/linux/main.c b/linux/main.c
-index c0822d0..0f7e242 100644
+index c0822d0..9483135 100644
 --- a/linux/main.c
 +++ b/linux/main.c
 @@ -36,7 +36,10 @@
@@ -629,16 +629,17 @@ index c0822d0..0f7e242 100644
  #include <time.h>
  #include <unistd.h>
  #include "pd_fs.h"
-@@ -63,6 +66,8 @@ static void texture_nearest(SDL_Texture *t) {
+@@ -63,6 +66,9 @@ static void texture_nearest(SDL_Texture *t) {
  #include "bug_report.h"
  #include "library.h"
  #include "rom_zip.h"
 +#include "n3ds_files.h"
 +#include "n3ds_game.h"
++#include "n3ds_companion.h"
  #include "shared_save.h"
  
  /* The cores' file ending: dlopen'd .so objects on Linux, .dll on Windows. */
-@@ -91,8 +96,49 @@ static void texture_nearest(SDL_Texture *t) {
+@@ -91,8 +97,49 @@ static void texture_nearest(SDL_Texture *t) {
  #define OUT_RATE 48000
  #define MODIFIER_TAP_FRAMES 6 // a tap of the MODIFIER alone reaches the game this long (Game Boy menus miss 1-frame presses)
  
@@ -688,7 +689,7 @@ index c0822d0..0f7e242 100644
  static SDL_AudioDeviceID audio;
  static volatile sig_atomic_t running = 1;
  static int appError;
-@@ -447,6 +493,69 @@ static void pointer_at(int x, int y) {
+@@ -447,6 +494,69 @@ static void pointer_at(int x, int y) {
    pointerX = px < -0x7FFF ? -0x7FFF : px > 0x7FFF ? 0x7FFF : px;
    pointerY = py < -0x7FFF ? -0x7FFF : py > 0x7FFF ? 0x7FFF : py;
  }
@@ -758,7 +759,7 @@ index c0822d0..0f7e242 100644
  static bool audioLost, outputChanged;
  static int key_named(const char *s);
  /* POCKET_KEYS="TICK:KEY[:HOLD],...": presses scripted by loop tick (each events() call), held HOLD ticks (2), for
-@@ -590,8 +699,9 @@ static void events(void) {
+@@ -590,8 +700,9 @@ static void events(void) {
      }
      if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) {
        mouseWindowX = e.button.x, mouseWindowY = e.button.y;
@@ -770,7 +771,7 @@ index c0822d0..0f7e242 100644
        if (pointerHeld) {
          pointerPulse = 1; // a click the core sees even when press and release fall in one frame
          libraryClick = true;
-@@ -609,7 +719,7 @@ static void events(void) {
+@@ -609,7 +720,7 @@ static void events(void) {
  #endif
      if (e.type == SDL_MOUSEMOTION) {
        mouseWindowX = e.motion.x, mouseWindowY = e.motion.y;
@@ -779,7 +780,7 @@ index c0822d0..0f7e242 100644
      }
      if (e.type == SDL_MOUSEWHEEL) {
        int steps = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
-@@ -633,6 +743,25 @@ static void events(void) {
+@@ -633,6 +744,47 @@ static void events(void) {
    }
    script_mouse();
    script_resize();
@@ -789,7 +790,29 @@ index c0822d0..0f7e242 100644
 +    static bool fromHelper;
 +    const uint32_t nowTaps = __atomic_load_n(&shm->touchTaps, __ATOMIC_ACQUIRE);
 +    const bool down = __atomic_load_n(&shm->touchDown, __ATOMIC_ACQUIRE);
-+    if (down || nowTaps != taps) {
++    // A 3DS game's companion (n3ds_companion.c): its touches, while it's up or on its tab, never reach the game.
++    static bool compTouch;
++    static int compX, compY;
++    bool forCompanion = false;
++    if (dual3ds && n3ds_companion_known()) {
++      const int tx = (int)(shm->touchU * 320 / 65536), ty = (int)(shm->touchV * 240 / 65536);
++      if (down && (compTouch || (!fromHelper && n3ds_companion_wants(tx, ty)))) {
++        compTouch = forCompanion = true;
++        compX = tx, compY = ty;
++        n3ds_companion_touch(tx, ty, true);
++      } else if (!down && compTouch) {
++        n3ds_companion_touch(compX, compY, false);
++        compTouch = false;
++        forCompanion = true;
++      } else if (!down && nowTaps != taps && n3ds_companion_wants(tx, ty)) { // a tap between two looks
++        n3ds_companion_touch(tx, ty, true);
++        n3ds_companion_touch(tx, ty, false);
++        forCompanion = true;
++      }
++    }
++    if (forCompanion)
++      ;
++    else if (down || nowTaps != taps) {
 +      if (pointer_bottom(shm->touchU, shm->touchV)) {
 +        pointerHeld = down;
 +        if (nowTaps != taps)
@@ -805,7 +828,7 @@ index c0822d0..0f7e242 100644
    script_keys();
  }
  /* POCKET_MOUSE="TICK:X:Y[:c],...": where the cursor is (window pixels) from that tick on, ",c" clicking then (",r" a right click), for
-@@ -1113,7 +1242,7 @@ static unsigned hotkeys_held(const int *hotkeys, unsigned modifier, unsigned *la
+@@ -1113,7 +1265,7 @@ static unsigned hotkeys_held(const int *hotkeys, unsigned modifier, unsigned *la
    for (int i = 0; i < HK_ACTIONS; i++) {
      int k = hotkeys[i];
      // REWIND's button is the game's while REWIND is off (L2 to start with: the core's own buttons may be on it).
@@ -814,7 +837,7 @@ index c0822d0..0f7e242 100644
        continue;
      unsigned bit = 1u << k;
      if (bit == modifier)
-@@ -1347,6 +1476,7 @@ static bool core_open(const char *path) {
+@@ -1347,6 +1499,7 @@ static bool core_open(const char *path) {
    SYM(cheat_reset, "retro_cheat_reset")
    SYM(cheat_set, "retro_cheat_set")
  #undef SYM
@@ -822,7 +845,7 @@ index c0822d0..0f7e242 100644
    return true;
  }
  #ifdef POCKET_PC_GAMES
-@@ -1471,6 +1601,10 @@ static char panelValue[32];
+@@ -1471,6 +1624,10 @@ static char panelValue[32];
  static char windowValue[32];   // the window the picture is drawn in, whatever PANEL preset is held
  static bool optionsChanged;
  static bool coreIsDolphin; // the GameCube / Wii core, loaded for an .iso / .ciso / .rvz
@@ -833,7 +856,7 @@ index c0822d0..0f7e242 100644
  static bool gcGameIsXD;    // the USA XD disc, which has its own 16:9 code; the hack stretches its map transitions
  static bool gcActiveAspect; // the aspect the core was loaded with: XD's own code cannot be undone mid-game
  
-@@ -1530,6 +1664,24 @@ static const char *gc_efb_scale(void) {
+@@ -1530,6 +1687,24 @@ static const char *gc_efb_scale(void) {
    return scale;
  }
  static const char *option_value(const char *key, const char *value) {
@@ -858,7 +881,7 @@ index c0822d0..0f7e242 100644
    if (coreIsDolphin && key) {
      if (!strcmp(key, "dolphin_main_cpu_thread"))
        return "disabled";
-@@ -1715,7 +1867,7 @@ static retro_proc_address_t PD_GLAPI hw_proc_address(const char *name) {
+@@ -1715,7 +1890,7 @@ static retro_proc_address_t PD_GLAPI hw_proc_address(const char *name) {
  }
  static bool hw_render_request(void *data) {
    struct retro_hw_render_callback *cb = data;
@@ -867,7 +890,7 @@ index c0822d0..0f7e242 100644
      return false;
    if (cb->context_type != RETRO_HW_CONTEXT_OPENGL_CORE && cb->context_type != RETRO_HW_CONTEXT_OPENGL)
      return false;
-@@ -1740,6 +1892,9 @@ static bool hw_render_request(void *data) {
+@@ -1740,6 +1915,9 @@ static bool hw_render_request(void *data) {
    return true;
  }
  // The core's frame in its framebuffer, read back and flipped into the host's texture (GL reads bottom-up).
@@ -877,7 +900,7 @@ index c0822d0..0f7e242 100644
  static void hw_frame(int w, int h) {
    if (!glContext || !glFbo || w <= 0 || h <= 0 || !frameTexture)
      return;
-@@ -1766,8 +1921,116 @@ static void hw_frame(int w, int h) {
+@@ -1766,8 +1944,119 @@ static void hw_frame(int w, int h) {
    pgReadPixels(0, 0, w, h, PG_RGBA, PG_UNSIGNED_BYTE, glPixels);
    for (int y = 0; y < h; y++)
      memcpy(glFlipped + (size_t)y * w * 4, glPixels + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
@@ -918,6 +941,7 @@ index c0822d0..0f7e242 100644
 +    for (int x = 0; x < bw; x++, src += 4 * step)
 +      d[x] = (uint32_t)src[0] << 16 | (uint32_t)src[1] << 8 | src[2];
 +  }
++  n3ds_companion_draw(bottom, bw, bh); // the companion, or its tab in the corner
 +  bot3dsW = bw; // shown after the core's run (hw_upload), like the top
 +  bot3dsH = bh;
 +}
@@ -986,6 +1010,8 @@ index c0822d0..0f7e242 100644
 +  hw_upload();
 +  if (coreIs3ds && !n3ds_game_known())
 +    n3ds_game_frame(0, 0, 0); // (the peek only)
++  if (coreIs3ds)
++    n3ds_companion_tick();
 +  if (coreIs3ds && n3ds_game_known()) { // the field camera: ZOOM's pull and the right stick, between two frames
 +    static Uint64 last;
 +    Uint64 now = SDL_GetPerformanceCounter();
@@ -996,7 +1022,7 @@ index c0822d0..0f7e242 100644
  }
  static void hw_resize(int w, int h) {
    if (!hwOn || !glContext || w <= 0 || h <= 0)
-@@ -1800,6 +2063,7 @@ static void hw_close(void) {
+@@ -1800,6 +2089,7 @@ static void hw_close(void) {
    memset(&hwRender, 0, sizeof hwRender);
  }
  #else
@@ -1004,7 +1030,7 @@ index c0822d0..0f7e242 100644
  static void hw_resize(int w, int h) { (void)w; (void)h; }
  static void hw_close(void) { hwOn = false; }
  #endif
-@@ -1811,6 +2075,15 @@ static void core_log(enum retro_log_level level, const char *fmt, ...) {
+@@ -1811,6 +2101,15 @@ static void core_log(enum retro_log_level level, const char *fmt, ...) {
    vfprintf(stderr, fmt, ap);
    va_end(ap);
  }
@@ -1020,7 +1046,7 @@ index c0822d0..0f7e242 100644
  static void frame_texture(void) {
    int w = (int)av.geometry.max_width, h = (int)av.geometry.max_height;
    if (frameTexture && w <= textureW && h <= textureH && pixelFormat == textureFormat && textureHw == hwOn)
-@@ -1851,6 +2124,12 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1851,6 +2150,12 @@ static bool environment(unsigned cmd, void *data) {
      // ASPECT is the companion's own (the app's SETTINGS > SCREEN): auto leaves its file's setting be.
      if (!strcmp(v->key, "pokedaisy_aspect"))
        v->value = "auto";
@@ -1033,7 +1059,7 @@ index c0822d0..0f7e242 100644
  #ifdef POCKET_PC_GAMES
      // mkxp-z: our preload scripts on (their option is "mkxp-z_preload-" + the file name in hex; "pokedaisy_" is
      // 706f6b6564616973795f), threaded audio off (save states and rewind need it off), states up to 512 MB.
-@@ -1912,7 +2191,7 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1912,7 +2217,7 @@ static bool environment(unsigned cmd, void *data) {
    }
    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
      // Only the GameCube / Wii core draws in hardware; the others fill a software frame every frame.
@@ -1042,7 +1068,7 @@ index c0822d0..0f7e242 100644
        return false;
      *(enum retro_hw_context_type *)data = RETRO_HW_CONTEXT_OPENGL_CORE;
      return true;
-@@ -1920,7 +2199,14 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1920,7 +2225,14 @@ static bool environment(unsigned cmd, void *data) {
    case RETRO_ENVIRONMENT_SET_HW_RENDER:
      return hw_render_request(data);
    case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT:
@@ -1058,7 +1084,7 @@ index c0822d0..0f7e242 100644
  #endif
    case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
      *(const char **)data = savesDir;
-@@ -1932,12 +2218,14 @@ static bool environment(unsigned cmd, void *data) {
+@@ -1932,12 +2244,14 @@ static bool environment(unsigned cmd, void *data) {
      // A geometry change keeps the aspect the core announced: Dolphin's widescreen hack's wider picture is reported in
      // the AV info, not in this frame shape (reading it here turned 16:9 back into the 4:3 frame's bars).
      av.geometry = *(const struct retro_game_geometry *)data;
@@ -1073,7 +1099,7 @@ index c0822d0..0f7e242 100644
      coreAspect = coreIsDolphin ? gc_aspect_value() : av.geometry.aspect_ratio;
      if (av.timing.sample_rate > 0)
        srcRate = av.timing.sample_rate; // the audio resampler follows the core's new rate
-@@ -2101,6 +2389,108 @@ static bool environment(unsigned cmd, void *data) {
+@@ -2101,6 +2415,108 @@ static bool environment(unsigned cmd, void *data) {
  }
  
  /* ---- video ---- */
@@ -1182,7 +1208,7 @@ index c0822d0..0f7e242 100644
  static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch) {
    panelActive = panelPending;
    panelPending = false;
-@@ -2129,6 +2519,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+@@ -2129,6 +2545,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
  #endif
        frameW = (int)w;
        frameH = (int)h;
@@ -1193,7 +1219,7 @@ index c0822d0..0f7e242 100644
        return;
      }
    }
-@@ -2140,6 +2534,18 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+@@ -2140,6 +2560,18 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
      fprintf(stderr, "Frame: %ux%u\n", w, h);
    frameW = (int)w;
    frameH = (int)h;
@@ -1212,7 +1238,7 @@ index c0822d0..0f7e242 100644
  }
  #ifdef POCKET_PC_GAMES
  static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch) { video_refresh(data, w, h, pitch); }
-@@ -2151,6 +2557,10 @@ static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch)
+@@ -2151,6 +2583,10 @@ static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch)
  /* The width the core's picture should take at the frame's height. Dolphin's widescreen hack renders 16:9 into its 4:3
   * framebuffer and reports that aspect, so the picture is stretched to it rather than shown in bars. */
  static double frame_pic_width(void) {
@@ -1223,7 +1249,7 @@ index c0822d0..0f7e242 100644
    if (hwOn && coreAspect > 0.1)
      return frameH * coreAspect;
    return frameW;
-@@ -2327,7 +2737,12 @@ static void present_game(const struct pd_menu *menu) {
+@@ -2327,7 +2763,12 @@ static void present_game(const struct pd_menu *menu) {
    SDL_GetRendererOutputSize(renderer, &ow, &oh);
    SDL_RenderClear(renderer);
    frameRect = frame_place(ow, oh);
@@ -1237,7 +1263,7 @@ index c0822d0..0f7e242 100644
      SDL_Rect src = {0, 0, frameW, frameH};
      SDL_FRect dst = {(float)frameRect.x, (float)frameRect.y, (float)frameRect.w, (float)frameRect.h};
      SDL_RenderCopyF(renderer, frameTexture, &src, &dst);
-@@ -2448,6 +2863,8 @@ static void present_game(const struct pd_menu *menu) {
+@@ -2448,6 +2889,8 @@ static void present_game(const struct pd_menu *menu) {
      overlay_draw(false);
    uint64_t t = SDL_GetPerformanceCounter();
    SDL_RenderPresent(renderer);
@@ -1246,7 +1272,7 @@ index c0822d0..0f7e242 100644
    presentMs += (double)(SDL_GetPerformanceCounter() - t) * 1000.0 / SDL_GetPerformanceFrequency();
  }
  static bool capture(const char *path) {
-@@ -2556,7 +2973,24 @@ static unsigned gameKeys; // this frame's joypad, in RETRO_DEVICE_ID_JOYPAD bits
+@@ -2556,7 +2999,24 @@ static unsigned gameKeys; // this frame's joypad, in RETRO_DEVICE_ID_JOYPAD bits
  static void input_poll(void) {}
  /* The sticks, for the cores that want analog (Dolphin's GameCube pad): the controller's own, or the D-pad's direction
   * when only a keyboard is there, so the arrows walk too. */
@@ -1271,7 +1297,7 @@ index c0822d0..0f7e242 100644
    bool left = index == RETRO_DEVICE_INDEX_ANALOG_LEFT;
    bool right = index == RETRO_DEVICE_INDEX_ANALOG_RIGHT;
    if ((!left && !right) || (id != RETRO_DEVICE_ID_ANALOG_X && id != RETRO_DEVICE_ID_ANALOG_Y))
-@@ -2756,7 +3190,8 @@ static bool vsyncPaced;
+@@ -2756,7 +3216,8 @@ static bool vsyncPaced;
  static int screenHz;
  static void pacing_start(double gameHz) {
    SDL_DisplayMode mode = {0};
@@ -1281,7 +1307,7 @@ index c0822d0..0f7e242 100644
    SDL_RendererInfo info;
    vsyncPaced = !getenv("POCKET_NO_VSYNC") && screenHz >= 58 && screenHz <= 62 &&
                 SDL_GetRendererInfo(renderer, &info) == 0 && (info.flags & SDL_RENDERER_PRESENTVSYNC) && gameHz > 0;
-@@ -3009,6 +3444,9 @@ static const char *core_for(const char *path) {
+@@ -3009,6 +3470,9 @@ static const char *core_for(const char *path) {
      return "pokedaisy_gbc_libretro" PD_CORE_EXT;
    if (ext && !strcasecmp(ext, ".nds"))
      return "pokedaisy_ds_libretro" PD_CORE_EXT;
@@ -1291,7 +1317,7 @@ index c0822d0..0f7e242 100644
  #ifdef POCKET_PC_GAMES
    // A PC fan game (Pokemon Essentials on RPG Maker XP): its Game.ini / mkxp.json, or the game folder zipped as .mkxpz.
    const char *base = strrchr(path, '/');
-@@ -3048,6 +3486,24 @@ static bool pokemon_rom(const char *path, const char *name) {
+@@ -3048,6 +3512,24 @@ static bool pokemon_rom(const char *path, const char *name) {
          return true;
      return false;
    }
@@ -1316,7 +1342,7 @@ index c0822d0..0f7e242 100644
    if (!strcasecmp(ext, ".iso") || !strcasecmp(ext, ".gcm")) {
      // A GameCube disc: the DVD magic, then XD's / Colosseum's game code at the header's start. The compressed forms
      // (.ciso, .rvz, .gcz, ...) hold no readable header here: they are listed when their name says Pokemon.
-@@ -3102,7 +3558,36 @@ static void unpacking_notice(void) {
+@@ -3102,7 +3584,36 @@ static void unpacking_notice(void) {
    library_present(NULL);
    libraryBusy = NULL;
  }
@@ -1353,7 +1379,7 @@ index c0822d0..0f7e242 100644
    const char *romPath = path;
    char unzipped[PATH_MAX - 8]; // its name and .sav still fit sav below
    if (rom_zipped(path)) {
-@@ -3141,6 +3626,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3141,6 +3652,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      return;
    }
    coreIsDolphin = !strcmp(coreName, "dolphin_libretro" PD_CORE_EXT);
@@ -1376,7 +1402,7 @@ index c0822d0..0f7e242 100644
    gc_detect_game(path);
    gcActiveAspect = hostSet.gcAspect;
    struct retro_system_info system = {0};
-@@ -3181,6 +3682,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3181,6 +3708,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    } else {
      pd_save_path(savesDir, path, sav, sizeof sav);
      snprintf(backups, sizeof backups, "%s/pokedaisy-backups", savesDir);
@@ -1399,7 +1425,7 @@ index c0822d0..0f7e242 100644
    }
    char ownSave[PATH_MAX * 2], shared[PATH_MAX * 2];
    int share = saveFile || exists(sav) ? 0 : shared_save_path(romPath, name, shared, sizeof shared);
-@@ -3289,7 +3806,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3289,7 +3832,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      hwgl_stop();
  #endif
      dlclose(core.dl);
@@ -1408,7 +1434,7 @@ index c0822d0..0f7e242 100644
      free(rom);
      appError = 1;
      notice("ROM load failed");
-@@ -3304,12 +3821,24 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3304,12 +3847,25 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
  
  #if PD_HW_RENDER
    if (hwOn && hwRender.context_reset) {
@@ -1423,6 +1449,7 @@ index c0822d0..0f7e242 100644
 +          (size_t (*)(uint32_t, char *, size_t))dlsym(core.dl, "pd_n3ds_modules"),
 +      };
 +      n3ds_game_start(n3ds_title_id(path), &m);
++      n3ds_companion_start(path, n3ds_title_id(path), &m);
 +    }
      fprintf(stderr, "GameCube: hardware rendering (OpenGL)\n");
      fflush(stderr);
@@ -1433,7 +1460,7 @@ index c0822d0..0f7e242 100644
  #ifdef POCKET_PC_GAMES
    if (hwgl_active()) {
      if (!hwgl_start(av.geometry.max_width, av.geometry.max_height)) {
-@@ -3365,10 +3894,11 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3365,10 +3921,11 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    rewindBudget = (size_t)(rewindMB > 0 ? rewindMB : 32) << 20; // a bad value (negative, 0) is the default
    rewindTick = 0;
    // A PC game's state is 512 MB: a step back every other frame can't be kept.
@@ -1447,7 +1474,7 @@ index c0822d0..0f7e242 100644
  #endif
    bool menuOpen = false, leave = false;
    struct pd_menu menu = {0}, hkMenu = {0};
-@@ -3550,7 +4080,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3550,7 +4107,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
        notice(state_file(ss, true) ? "State saved" : "State save failed");
      if (hkFired & (1u << HK_LOAD))
        notice(!exists(ss) ? "No state saved yet" : state_file(ss, false) ? "State loaded" : "State load failed");
@@ -1463,7 +1490,7 @@ index c0822d0..0f7e242 100644
        notice("REWIND is off: turn it on in the menu");
      int menuClicked = -1;
      const bool menuFrame = menuOpen; // the frame that closes the menu is still the menu's
-@@ -3876,12 +4413,12 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3876,12 +4440,12 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      if (rewinding) {
        muted = true;
        if (rewind_pop())
@@ -1478,12 +1505,13 @@ index c0822d0..0f7e242 100644
          wheelSteps = 0; // the core has read this frame's notches
          if (modifierPulse && --pulseLeft <= 0) {
            gameKeys &= ~joypad(modifierPulse);
-@@ -3965,13 +4502,17 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -3965,13 +4529,18 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    free(sramCopy.data);
    rewind_clear();
    web_clear_frame(); // no companion of this game's stays on the page after it closes
 +  // The 3DS core lets its renderer go in context_destroy (hw_close), which needs the emulated system still there.
 +  n3ds_game_stop();
++  n3ds_companion_stop();
 +  if (coreIs3ds)
 +    hw_close();
    core.unload_game();
@@ -1497,7 +1525,7 @@ index c0822d0..0f7e242 100644
    free(rom);
    if (audio)
      SDL_ClearQueuedAudio(audio);
-@@ -4493,6 +5034,7 @@ static void library_present(struct pd_menu *page) {
+@@ -4493,6 +5062,7 @@ static void library_present(struct pd_menu *page) {
    SDL_RenderClear(renderer);
    pd_canvas_init(&overlay, w, h, overlayPx);
    library_draw(&overlay);
@@ -1505,7 +1533,7 @@ index c0822d0..0f7e242 100644
    if (page) {
      // The KEYBOARD page over the list, the list dimmed behind it as the game list's own windows dim it. The page is
      // drawn at the host menu's own density (320x240) and scaled up whole, so its text is as large as in a game.
-@@ -4631,7 +5173,341 @@ static void exe_dir(const char *argv0) {
+@@ -4631,7 +5201,341 @@ static void exe_dir(const char *argv0) {
  #endif
    snprintf(exeDir, sizeof exeDir, "%s", p);
  }
@@ -1847,7 +1875,7 @@ index c0822d0..0f7e242 100644
  #ifdef PD_UWP
    /* A packaged app has no console and can write nothing beside its exe: DATA (roms, saves, states, host.ini) lives in
     * the app's local folder, and stderr, where the host says what it is doing, goes to a file there. The cores stay in
-@@ -4742,7 +5618,36 @@ int main(int argc, char **argv) {
+@@ -4742,7 +5646,36 @@ int main(int argc, char **argv) {
                   (!strcmp(driver, "windows") || !strcmp(driver, "x11") || !strcmp(driver, "wayland") ||
                    !strcmp(driver, "cocoa"));
    bool fullscreen = hostSet.fullscreen || getenv("POCKET_FULLSCREEN") != NULL || gamescope;
@@ -1885,7 +1913,7 @@ index c0822d0..0f7e242 100644
      fullscreen = false;
    // POCKET_WINDOW=WxH: a window the size of a device's panel, for trying a layout on a desktop.
    int winW = W, winH = H;
-@@ -4757,7 +5662,9 @@ int main(int argc, char **argv) {
+@@ -4757,7 +5690,9 @@ int main(int argc, char **argv) {
      window_first_place(winW, winH, &winX, &winY);
    // On a desktop the fullscreen setting is the desktop's own mode (F11 switches it back and forth); a handheld's
    // framebuffer and gamescope keep the display mode they always had.
@@ -1896,7 +1924,7 @@ index c0822d0..0f7e242 100644
    window = SDL_CreateWindow(PD_HOST_NAME, winX, winY, fullscreen ? display.w : winW, fullscreen ? display.h : winH,
                              fullscreen ? (windowedHost ? fullFlag | SDL_WINDOW_RESIZABLE : fullFlag) : SDL_WINDOW_RESIZABLE);
    if (window && windowedHost && !fullscreen && !size && hostSet.maximized)
-@@ -4780,6 +5687,30 @@ int main(int argc, char **argv) {
+@@ -4780,6 +5715,30 @@ int main(int argc, char **argv) {
    SDL_RendererInfo rendererInfo;
    if (!SDL_GetRendererInfo(renderer, &rendererInfo))
      fprintf(stderr, "Video backend: %s\n", rendererInfo.name);
@@ -1927,7 +1955,7 @@ index c0822d0..0f7e242 100644
  #ifdef _WIN32
    // The mouse taps the library and the app's own overlays: its cursor stays on screen.
    SDL_ShowCursor(SDL_ENABLE);
-@@ -4802,6 +5733,21 @@ int main(int argc, char **argv) {
+@@ -4802,6 +5761,21 @@ int main(int argc, char **argv) {
      if (SDL_IsGameController(i))
        controller_added(i);
    SDL_Joystick *js = !controller && rawTrimui && SDL_NumJoysticks() ? SDL_JoystickOpen(0) : NULL;
@@ -1949,7 +1977,7 @@ index c0822d0..0f7e242 100644
    if (rom)
      run_game(rom, frames, shot, false);
    else {
-@@ -4987,6 +5933,7 @@ int main(int argc, char **argv) {
+@@ -4987,6 +5961,7 @@ int main(int argc, char **argv) {
      SDL_DestroyTexture(overlayTexture);
    if (lcdTexture)
      SDL_DestroyTexture(lcdTexture);
@@ -1957,6 +1985,712 @@ index c0822d0..0f7e242 100644
    if (windowedHost)
      host_save(); // the window's size, place and maximized state, as the player left them
    web_stop();
+diff --git a/linux/n3ds_companion.c b/linux/n3ds_companion.c
+new file mode 100644
+index 0000000..cd4d2db
+--- /dev/null
++++ b/linux/n3ds_companion.c
+@@ -0,0 +1,668 @@
++/* Thor build: the companion for 3DS Pokemon games, on the bottom screen beside the game's touch screen (the Android
++ * app's PARTY and BAG for 3DS games, Gen6Reader / Gen6Text). The party and the bag are read from the game's memory
++ * with the addresses the app found; the names come from the player's own cart (its RomFS text archive for the save's
++ * language), never bundled. A tab in the touch screen's corner opens it; GAME SCREEN goes back. */
++#define _FILE_OFFSET_BITS 64
++#include "n3ds_companion.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++
++#include "pd_canvas.h"
++#include "pd_style.h"
++
++// ---- what each game keeps where ------------------------------------------------------------------------------------
++
++struct pocket {
++  int offset, capacity;
++  const char *name;
++};
++struct game {
++  uint32_t party, stride, statsAt, myStatus, bag;
++  int languageAt;
++  bool bagGen7;
++  struct pocket pockets[6];
++  int pocketCount;
++  // The cart's text: the archive's folder, each language's file there, and the lines' files.
++  const char *textPrefix;
++  int archives[9]; // by MyStatus language (1 Japanese ... 8 Korean); 0 = English's
++  int species, moves, items, abilities, natures;
++};
++
++#define XY_POCKETS {{0x400, 400, "ITEMS"}, {0xA40, 96, "KEY ITEMS"}, {0xBC0, 106, "TMs"}, {0xD68, 64, "MEDICINE"}, {0xE68, 64, "BERRIES"}}
++static const struct game X_USA = {0x08CE1CE8, 0x1E4, 0x158, 0x08C79C2C, 0x08C67154, 0x2D, false, XY_POCKETS, 5,
++                                  "a/0/7/", {0, 3, 4, 5, 6, 7, 0, 8, 9}, 80, 13, 96, 34, 47};
++static const struct game X_LEGACY = {0x08CE1CE8 + 0x10, 0x1E4, 0x158, 0x08C79C2C + 0x10, 0x08C67154 + 0x10, 0x2D, false,
++                                     XY_POCKETS, 5, "a/0/7/", {0, 3, 4, 5, 6, 7, 0, 8, 9}, 80, 13, 96, 34, 47};
++static const struct game ORAS_USA = {0x08CF727C, 0x1E4, 0x158, 0x08C7D350, 0x08C6A880, 0x2D, false, XY_POCKETS, 5,
++                                     "a/0/7/", {0, 2, 3, 4, 5, 6, 0, 7, 8}, 98, 14, 114, 37, 51};
++static const struct game SM_USA = {0x34195E10, 0x1E4, 0x158, 0x330D67D0, 0x330D5934, 0x35, true,
++                                   {{0x000, 430, "ITEMS"}, {0x6B8, 184, "KEY ITEMS"}, {0x998, 108, "TMs"},
++                                    {0xB48, 64, "MEDICINE"}, {0xC48, 72, "BERRIES"}, {0xD68, 30, "Z-CRYSTALS"}},
++                                   6, "a/0/3/", {0, 1, 2, 3, 4, 5, 0, 6, 7}, 55, 113, 36, 96, 87};
++
++static const struct game *game_for(uint64_t tid) {
++  if ((uint32_t)(tid >> 32) != 0x00040000u)
++    return NULL;
++  switch ((uint32_t)tid) {
++  case 0x00055D00: case 0x00055E00: return &X_USA;
++  case 0x0E4C3100: case 0x0E4C3200: return &X_LEGACY;
++  case 0x0011C400: case 0x0011C500: return &ORAS_USA;
++  case 0x00164800: case 0x00175E00: return &SM_USA;
++  default: return NULL;
++  }
++}
++
++// ---- the cart's RomFS and text --------------------------------------------------------------------------------------
++
++static uint32_t le32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
++static unsigned le16(const unsigned char *p) { return (unsigned)p[0] | (unsigned)p[1] << 8; }
++
++static bool read_at(FILE *f, off_t at, void *out, size_t n) { return !fseeko(f, at, SEEK_SET) && fread(out, 1, n, f) == n; }
++
++// A RomFS name (UTF-16) equal to [s] (ASCII).
++static bool name_is(const unsigned char *meta, size_t metaLen, uint32_t o, uint32_t lenOff, const char *s) {
++  if ((size_t)o + lenOff + 4 > metaLen)
++    return false;
++  uint32_t len = le32(meta + o + lenOff);
++  size_t n = strlen(s);
++  if (len != n * 2 || (size_t)o + lenOff + 4 + len > metaLen)
++    return false;
++  for (size_t i = 0; i < n; i++)
++    if (le16(meta + o + lenOff + 4 + 2 * i) != (unsigned char)s[i])
++      return false;
++  return true;
++}
++
++/* The file at [path] in the cart's RomFS (NCSD, the first NCCH partition, IVFC level 3): its bytes (free them). */
++static unsigned char *romfs_read(const char *cart, const char *path, size_t *size) {
++  FILE *f = fopen(cart, "rb");
++  if (!f)
++    return NULL;
++  unsigned char h[0x200], n[0x200], iv[0x60], l3[0x28];
++  unsigned char *dirs = NULL, *files = NULL, *out = NULL;
++  off_t part0, romfs, level3;
++  if (!read_at(f, 0, h, sizeof h) || memcmp(h + 0x100, "NCSD", 4))
++    goto done;
++  part0 = (off_t)le32(h + 0x120) * 0x200;
++  if (!read_at(f, part0, n, sizeof n) || memcmp(n + 0x100, "NCCH", 4))
++    goto done;
++  romfs = part0 + (off_t)le32(n + 0x1B0) * 0x200;
++  if (!read_at(f, romfs, iv, sizeof iv) || memcmp(iv, "IVFC", 4))
++    goto done;
++  {
++    off_t master = le32(iv + 8), block = (off_t)1 << le32(iv + 0x4C);
++    level3 = romfs + (0x60 + master + block - 1) / block * block;
++  }
++  if (!read_at(f, level3, l3, sizeof l3))
++    goto done;
++  uint32_t dirsLen = le32(l3 + 0x10), filesLen = le32(l3 + 0x20);
++  if (dirsLen > (16u << 20) || filesLen > (16u << 20) || !(dirs = malloc(dirsLen + 1)) || !(files = malloc(filesLen + 1)) ||
++      !read_at(f, level3 + le32(l3 + 0x0C), dirs, dirsLen) || !read_at(f, level3 + le32(l3 + 0x1C), files, filesLen))
++    goto done;
++  off_t data = level3 + le32(l3 + 0x24);
++  char p[64];
++  snprintf(p, sizeof p, "%s", path);
++  uint32_t dir = 0;
++  for (char *part = strtok(p, "/"), *next; part; part = next) {
++    next = strtok(NULL, "/");
++    if (dir + 0x10 > dirsLen)
++      goto done;
++    if (!next) { // the file
++      for (uint32_t file = le32(dirs + dir + 0x0C); file != 0xFFFFFFFFu && file + 0x20 <= filesLen; file = le32(files + file + 4))
++        if (name_is(files, filesLen, file, 0x1C, part)) {
++          uint64_t at = (uint64_t)le32(files + file + 8) | (uint64_t)le32(files + file + 12) << 32;
++          uint64_t len = (uint64_t)le32(files + file + 16) | (uint64_t)le32(files + file + 20) << 32;
++          if (len > (64u << 20) || !(out = malloc(len ? len : 1)) || !read_at(f, data + (off_t)at, out, len)) {
++            free(out);
++            out = NULL;
++          } else
++            *size = len;
++          goto done;
++        }
++      goto done;
++    }
++    uint32_t child = le32(dirs + dir + 8);
++    while (child != 0xFFFFFFFFu && child + 0x18 <= dirsLen && !name_is(dirs, dirsLen, child, 0x14, part))
++      child = le32(dirs + child + 4);
++    if (child == 0xFFFFFFFFu || child + 0x18 > dirsLen)
++      goto done;
++    dir = child;
++  }
++done:
++  free(dirs);
++  free(files);
++  fclose(f);
++  return out;
++}
++
++/* A GARC's [index]th file (its first sub-file), pointing into [blob]. */
++static const unsigned char *garc_file(const unsigned char *blob, size_t size, int index, size_t *len) {
++  if (size < 0x1C || memcmp(blob, "CRAG", 4))
++    return NULL;
++  uint32_t header = le32(blob + 4), dataOff = le32(blob + 0x10), o = header;
++  if (o + 8 > size || memcmp(blob + o, "OTAF", 4))
++    return NULL;
++  o += le32(blob + o + 4);
++  if (o + 12 > size || memcmp(blob + o, "BTAF", 4))
++    return NULL;
++  uint32_t count = le32(blob + o + 8), p = o + 12;
++  for (uint32_t i = 0; i < count && p + 4 <= size; i++) {
++    uint32_t bits = le32(blob + p);
++    p += 4;
++    bool first = true;
++    for (int bit = 0; bit < 32; bit++)
++      if (bits >> bit & 1) {
++        if (p + 12 > size)
++          return NULL;
++        if (i == (uint32_t)index && first) {
++          uint32_t start = le32(blob + p), end = le32(blob + p + 4);
++          if (end < start || (size_t)dataOff + end > size)
++            return NULL;
++          *len = end - start;
++          return blob + dataOff + start;
++        }
++        first = false;
++        p += 12;
++      }
++    if (i == (uint32_t)index)
++      return NULL;
++  }
++  return NULL;
++}
++
++struct lines {
++  char **line;
++  int count;
++};
++
++static void put_utf8(char *out, size_t *n, size_t cap, unsigned c) {
++  if (c == 0xE08E)
++    c = 0x2642; // the game's own male / female signs
++  else if (c == 0xE08F)
++    c = 0x2640;
++  char b[4];
++  int k;
++  if (c < 0x80)
++    b[0] = (char)c, k = 1;
++  else if (c < 0x800)
++    b[0] = (char)(0xC0 | c >> 6), b[1] = (char)(0x80 | (c & 0x3F)), k = 2;
++  else
++    b[0] = (char)(0xE0 | c >> 12), b[1] = (char)(0x80 | (c >> 6 & 0x3F)), b[2] = (char)(0x80 | (c & 0x3F)), k = 3;
++  if (*n + (size_t)k < cap) {
++    memcpy(out + *n, b, (size_t)k);
++    *n += (size_t)k;
++  }
++}
++
++/* A Gen 6 / 7 text file's lines (each XORed with a key turning 3 bits a character, 0x7C89 + 0x2983 a line). */
++static struct lines text_lines(const unsigned char *f, size_t size) {
++  struct lines L = {0};
++  if (size < 0x10)
++    return L;
++  unsigned count = le16(f + 2);
++  uint32_t base = le32(f + 0x0C);
++  if (!count || (size_t)base + 4 + (size_t)count * 8 > size || !(L.line = calloc(count, sizeof *L.line)))
++    return L;
++  unsigned key = 0x7C89;
++  for (unsigned i = 0; i < count; i++, key = (key + 0x2983) & 0xFFFF) {
++    uint32_t off = le32(f + base + 4 + i * 8);
++    unsigned len = le16(f + base + 8 + i * 8), k = key;
++    char s[128];
++    size_t n = 0;
++    if ((size_t)base + off + (size_t)len * 2 > size || len > 512)
++      len = 0;
++    unsigned chars[512];
++    for (unsigned j = 0; j < len; j++) {
++      chars[j] = le16(f + base + off + j * 2) ^ k;
++      k = ((k << 3) | (k >> 13)) & 0xFFFF;
++    }
++    for (unsigned j = 0; j < len;) {
++      unsigned c = chars[j];
++      if (c == 0)
++        break;
++      if (c == 0x10) { // a variable: its count, then its words
++        j += 2 + (j + 1 < len ? chars[j + 1] : 0);
++        continue;
++      }
++      put_utf8(s, &n, sizeof s, c);
++      j++;
++    }
++    s[n] = 0;
++    L.line[i] = strdup(s);
++  }
++  L.count = (int)count;
++  return L;
++}
++
++static void lines_free(struct lines *L) {
++  for (int i = 0; i < L->count; i++)
++    free(L->line[i]);
++  free(L->line);
++  L->line = NULL;
++  L->count = 0;
++}
++
++static const char *line_of(const struct lines *L, int i) { return i >= 0 && i < L->count && L->line[i] ? L->line[i] : ""; }
++
++// ---- the game's party and bag ---------------------------------------------------------------------------------------
++
++#define STORED 0xE8
++#define PARTY 0x104
++
++struct mon {
++  int species, form, item, ability, nature, level, hp, maxHp, moves[4], pp[4], stats[5];
++  bool egg, shiny, female, genderless;
++  uint32_t status;
++  char nick[48];
++};
++
++static const char ORDERS[24][5] = {"ABCD", "ABDC", "ACBD", "ACDB", "ADBC", "ADCB", "BACD", "BADC", "BCAD", "BCDA", "BDAC", "BDCA",
++                                   "CABD", "CADB", "CBAD", "CBDA", "CDAB", "CDBA", "DABC", "DACB", "DBAC", "DBCA", "DCAB", "DCBA"};
++
++// A party Pokemon (PK6 / PK7 and its party stats) decrypted; false = an empty slot or a bad checksum.
++static bool decode(const unsigned char *raw, struct mon *m) {
++  unsigned char out[PARTY], plain[PARTY];
++  const uint32_t ec = le32(raw);
++  memcpy(out, raw, PARTY);
++  uint32_t seed = ec;
++  for (int i = 8; i < PARTY; i += 2) {
++    if (i == STORED)
++      seed = ec; // the party stats: the cipher started again
++    seed = seed * 0x41C64E6Du + 0x6073u;
++    unsigned v = le16(raw + i) ^ (seed >> 16);
++    out[i] = (unsigned char)v, out[i + 1] = (unsigned char)(v >> 8);
++  }
++  memcpy(plain, out, PARTY);
++  const char *order = ORDERS[((ec >> 13) & 31) % 24];
++  for (int k = 0; k < 4; k++)
++    memcpy(plain + 8 + 56 * (order[k] - 'A'), out + 8 + 56 * k, 56);
++  unsigned sum = 0;
++  for (int j = 8; j < STORED; j += 2)
++    sum = (sum + le16(plain + j)) & 0xFFFF;
++  if (sum != le16(plain + 6) || !le16(plain + 8))
++    return false;
++  memset(m, 0, sizeof *m);
++  m->species = (int)le16(plain + 8);
++  m->item = (int)le16(plain + 0x0A);
++  m->ability = plain[0x14];
++  m->nature = plain[0x1C];
++  m->form = plain[0x1D] >> 3;
++  m->female = plain[0x1D] & 2;
++  m->genderless = plain[0x1D] & 4;
++  const uint32_t pid = le32(plain + 0x18);
++  m->shiny = ((le16(plain + 0x0C) ^ le16(plain + 0x0E) ^ (pid >> 16) ^ (pid & 0xFFFF)) & 0xFFFF) < 16;
++  size_t n = 0;
++  for (int i = 0; i < 12; i++) {
++    unsigned c = le16(plain + 0x40 + 2 * i);
++    if (!c)
++      break;
++    put_utf8(m->nick, &n, sizeof m->nick, c);
++  }
++  m->nick[n] = 0;
++  for (int i = 0; i < 4; i++) {
++    m->moves[i] = (int)le16(plain + 0x5A + 2 * i);
++    m->pp[i] = plain[0x62 + i];
++  }
++  m->egg = (le32(plain + 0x74) >> 30) & 1;
++  m->status = le32(plain + 0xE8);
++  m->level = plain[0xEC];
++  m->hp = (int)le16(plain + 0xF0);
++  m->maxHp = (int)le16(plain + 0xF2);
++  for (int i = 0; i < 5; i++)
++    m->stats[i] = (int)le16(plain + 0xF4 + 2 * i);
++  return true;
++}
++
++struct item {
++  int id, count;
++};
++
++static const struct game *g;
++static struct n3ds_mem mem;
++static char cart[4096];
++static struct mon party[6];
++static int partyCount = -1, language;
++static struct item *bag[6];
++static int bagCount[6];
++static struct lines tSpecies, tMoves, tItems, tAbilities, tNatures;
++static int textLanguage = -1;
++static bool textFailed;
++
++static void text_load(void) {
++  if (language == textLanguage || textFailed)
++    return;
++  lines_free(&tSpecies), lines_free(&tMoves), lines_free(&tItems), lines_free(&tAbilities), lines_free(&tNatures);
++  int a = language >= 1 && language <= 8 && g->archives[language] ? g->archives[language] : g->archives[2];
++  char path[32];
++  snprintf(path, sizeof path, "%s%d", g->textPrefix, a);
++  size_t size = 0;
++  unsigned char *blob = romfs_read(cart, path, &size);
++  textLanguage = language;
++  if (!blob) {
++    textFailed = true;
++    fprintf(stderr, "3DS companion: the cart's text (%s) couldn't be read\n", path);
++    return;
++  }
++  const int files[5] = {g->species, g->moves, g->items, g->abilities, g->natures};
++  struct lines *to[5] = {&tSpecies, &tMoves, &tItems, &tAbilities, &tNatures};
++  for (int i = 0; i < 5; i++) {
++    size_t len = 0;
++    const unsigned char *f = garc_file(blob, size, files[i], &len);
++    if (f)
++      *to[i] = text_lines(f, len);
++  }
++  free(blob);
++  fprintf(stderr, "3DS companion: names from the cart (%s, %d species)\n", path, tSpecies.count);
++}
++
++static void sample(void) {
++  unsigned char *buf = malloc(0x1E4 * 6);
++  if (!buf)
++    return;
++  partyCount = 0;
++  if (mem.read(g->party, buf, g->stride * 6) == g->stride * 6)
++    for (int slot = 0; slot < 6; slot++) {
++      unsigned char raw[PARTY];
++      memcpy(raw, buf + slot * g->stride, STORED);
++      memcpy(raw + STORED, buf + slot * g->stride + g->statsAt, PARTY - STORED);
++      if (decode(raw, &party[partyCount]))
++        partyCount++;
++    }
++  free(buf);
++  unsigned char lang;
++  if (mem.read(g->myStatus + (uint32_t)g->languageAt, &lang, 1) == 1)
++    language = lang;
++  for (int p = 0; p < g->pocketCount; p++) {
++    const struct pocket *pk = &g->pockets[p];
++    unsigned char *raw = malloc((size_t)pk->capacity * 4);
++    struct item *items = realloc(bag[p], (size_t)pk->capacity * sizeof *items);
++    if (!raw || !items) {
++      free(raw);
++      continue;
++    }
++    bag[p] = items;
++    bagCount[p] = 0;
++    if (mem.read(g->bag + (uint32_t)pk->offset, raw, (size_t)pk->capacity * 4) == (size_t)pk->capacity * 4)
++      for (int i = 0; i < pk->capacity; i++) {
++        int id, count;
++        if (g->bagGen7) {
++          uint32_t v = le32(raw + 4 * i);
++          id = (int)(v & 0x3FF), count = (int)(v >> 10 & 0x3FF);
++        } else
++          id = (int)le16(raw + 4 * i), count = (int)le16(raw + 4 * i + 2);
++        if (!id)
++          break;
++        items[bagCount[p]++] = (struct item){id, count};
++      }
++    free(raw);
++  }
++}
++
++// ---- the view -------------------------------------------------------------------------------------------------------
++
++enum { V_GAME, V_PARTY, V_MON, V_BAG };
++static int view = V_GAME, monAt, pocket, scroll, frames;
++static bool wasDown, dragging;
++static int downX, downY, scrollAtDown;
++static bool dirty = true;
++
++void n3ds_companion_start(const char *rom, uint64_t tid, const struct n3ds_mem *m) {
++  n3ds_companion_stop();
++  g = m && m->read ? game_for(tid) : NULL;
++  if (!g)
++    return;
++  mem = *m;
++  snprintf(cart, sizeof cart, "%s", rom);
++  partyCount = -1;
++  language = 2;
++  textLanguage = -1;
++  textFailed = false;
++  view = V_GAME;
++  pocket = scroll = 0;
++  dirty = true;
++}
++
++void n3ds_companion_stop(void) {
++  g = NULL;
++  lines_free(&tSpecies), lines_free(&tMoves), lines_free(&tItems), lines_free(&tAbilities), lines_free(&tNatures);
++  for (int p = 0; p < 6; p++) {
++    free(bag[p]);
++    bag[p] = NULL;
++    bagCount[p] = 0;
++  }
++}
++
++bool n3ds_companion_known(void) { return g != NULL; }
++bool n3ds_companion_open(void) { return g && view != V_GAME; }
++
++void n3ds_companion_tick(void) {
++  if (!g || view == V_GAME)
++    return;
++  if (frames++ % 30 == 0) { // twice a second while it's shown
++    sample();
++    text_load();
++    dirty = true;
++  }
++}
++
++// The tab in the touch screen's corner that opens the companion (the game's screen's own pixels elsewhere).
++#define TAB_W 30
++#define TAB_H 18
++static bool on_tab(int x, int y) { return x >= 320 - TAB_W && y >= 240 - TAB_H; }
++
++// The companion's rows: the header (y 0..23) with PARTY / BAG / GAME, then the page.
++#define HEAD 24
++static const char *const TABS[3] = {"PARTY", "BAG", "GAME SCREEN"};
++static const int TAB_X[4] = {0, 84, 152, 320};
++
++bool n3ds_companion_touch(int x, int y, bool down) {
++  if (!g)
++    return false;
++  bool press = down && !wasDown, release = !down && wasDown;
++  wasDown = down;
++  if (view == V_GAME) {
++    if (press && on_tab(x, y)) {
++      view = V_PARTY;
++      frames = 0;
++      dirty = true;
++      wasDown = false;
++      return true;
++    }
++    return on_tab(x, y) && down;
++  }
++  if (press) {
++    downX = x, downY = y, scrollAtDown = scroll;
++    dragging = false;
++  }
++  if (down && !press && view == V_BAG && abs(y - downY) > 6) { // a drag scrolls the list
++    dragging = true;
++    scroll = scrollAtDown - (y - downY) / 18;
++    dirty = true;
++  }
++  if (release && !dragging) {
++    if (downY < HEAD) {
++      for (int t = 0; t < 3; t++)
++        if (downX >= TAB_X[t] && downX < TAB_X[t + 1])
++          view = t == 0 ? V_PARTY : t == 1 ? V_BAG : V_GAME;
++      frames = 0;
++    } else if (view == V_PARTY) {
++      int row = (downY - HEAD) / 36;
++      if (row >= 0 && row < partyCount)
++        view = V_MON, monAt = row;
++    } else if (view == V_MON) {
++      view = V_PARTY;
++    } else if (view == V_BAG && downY < HEAD + 22) {
++      int w = 320 / (g->pocketCount ? g->pocketCount : 1);
++      pocket = downX / w < g->pocketCount ? downX / w : pocket;
++      scroll = 0;
++    }
++    dirty = true;
++  }
++  return true;
++}
++
++static const uint32_t BG = 0x1E2A3C, PANEL = 0x2B3B54, LINE = 0x3E5274, TEXT = 0xF2F4F8, DIM = 0x9FB0C8, ACCENT = 0xF5C542,
++                      HP_OK = 0x52C76B, HP_MID = 0xE8C33A, HP_LOW = 0xE5533D;
++
++static void hp_bar(struct pd_canvas *c, int x, int y, int w, int hp, int max) {
++  pd_fill(c, x, y, w, 5, 0x0E141E);
++  int fill = max > 0 ? w * (hp < max ? hp : max) / max : 0;
++  uint32_t col = max > 0 && hp * 5 <= max ? HP_LOW : max > 0 && hp * 2 <= max ? HP_MID : HP_OK;
++  pd_fill(c, x, y, fill, 5, col);
++}
++
++static const char *species_name(const struct mon *m) {
++  const char *s = line_of(&tSpecies, m->species);
++  return *s ? s : "?";
++}
++
++static void draw_header(struct pd_canvas *c) {
++  pd_fill(c, 0, 0, 320, HEAD, PANEL);
++  int sel = view == V_BAG ? 1 : 0;
++  for (int t = 0; t < 3; t++) {
++    int x0 = TAB_X[t], w = TAB_X[t + 1] - x0;
++    if (t == sel)
++      pd_fill(c, x0, HEAD - 3, w, 3, ACCENT);
++    int tw = pd_text_width(TABS[t]);
++    pd_text(c, x0 + (w - tw) / 2, 5, TABS[t], t == sel ? TEXT : DIM, PD_NO_SHADOW);
++  }
++  pd_fill(c, 0, HEAD, 320, 1, LINE);
++}
++
++static void draw_party(struct pd_canvas *c) {
++  if (partyCount <= 0) {
++    pd_text(c, 12, HEAD + 16, partyCount < 0 ? "Reading the party..." : "No party yet.", DIM, PD_NO_SHADOW);
++    return;
++  }
++  for (int i = 0; i < partyCount; i++) {
++    const struct mon *m = &party[i];
++    int y = HEAD + 1 + i * 36;
++    if (i & 1)
++      pd_fill(c, 0, y, 320, 36, 0x223047);
++    char name[96], lv[16];
++    snprintf(name, sizeof name, "%s%s", m->egg ? "Egg" : (m->nick[0] ? m->nick : species_name(m)), m->shiny ? " *" : "");
++    pd_text_fit(c, 10, y + 3, 170, name, m->shiny ? ACCENT : TEXT, PD_NO_SHADOW);
++    if (!m->egg) {
++      snprintf(lv, sizeof lv, "Lv%d", m->level);
++      pd_text(c, 186, y + 3, lv, DIM, PD_NO_SHADOW);
++      if (!m->genderless)
++        pd_text(c, 230, y + 3, m->female ? "\xE2\x99\x80" : "\xE2\x99\x82", m->female ? 0xF08AA0 : 0x7FB2F0, PD_NO_SHADOW);
++      char hp[24];
++      snprintf(hp, sizeof hp, "%d/%d", m->hp, m->maxHp);
++      pd_text_right(c, 310, y + 3, hp, DIM, PD_NO_SHADOW);
++      hp_bar(c, 10, y + 24, 300, m->hp, m->maxHp);
++    }
++  }
++  pd_text(c, 8, 240 - 14, "Tap a Pokemon for its summary", DIM, PD_NO_SHADOW);
++}
++
++static void draw_mon(struct pd_canvas *c) {
++  if (monAt >= partyCount) {
++    view = V_PARTY;
++    draw_party(c);
++    return;
++  }
++  const struct mon *m = &party[monAt];
++  char s[128];
++  snprintf(s, sizeof s, "%s  Lv%d", m->nick[0] ? m->nick : species_name(m), m->level);
++  pd_text_fit(c, 10, HEAD + 6, 300, s, TEXT, PD_NO_SHADOW);
++  snprintf(s, sizeof s, "%s%s", species_name(m), m->shiny ? "  (shiny)" : "");
++  pd_text_fit(c, 10, HEAD + 22, 300, s, DIM, PD_NO_SHADOW);
++  snprintf(s, sizeof s, "HP %d/%d", m->hp, m->maxHp);
++  pd_text(c, 10, HEAD + 40, s, TEXT, PD_NO_SHADOW);
++  hp_bar(c, 110, HEAD + 46, 200, m->hp, m->maxHp);
++  static const char *const STAT[5] = {"Atk", "Def", "Spe", "SpA", "SpD"};
++  for (int i = 0; i < 5; i++) {
++    snprintf(s, sizeof s, "%s %d", STAT[i], m->stats[i]);
++    pd_text(c, 10 + i * 61, HEAD + 58, s, DIM, PD_NO_SHADOW);
++  }
++  snprintf(s, sizeof s, "Ability: %s", line_of(&tAbilities, m->ability));
++  pd_text_fit(c, 10, HEAD + 76, 300, s, TEXT, PD_NO_SHADOW);
++  snprintf(s, sizeof s, "Nature: %s", line_of(&tNatures, m->nature));
++  pd_text_fit(c, 10, HEAD + 92, 150, s, TEXT, PD_NO_SHADOW);
++  snprintf(s, sizeof s, "Item: %s", m->item ? line_of(&tItems, m->item) : "none");
++  pd_text_fit(c, 160, HEAD + 92, 150, s, TEXT, PD_NO_SHADOW);
++  for (int i = 0; i < 4; i++) {
++    int y = HEAD + 112 + i * 22;
++    pd_fill(c, 8, y, 304, 20, i & 1 ? 0x223047 : PANEL);
++    if (!m->moves[i])
++      continue;
++    pd_text_fit(c, 14, y + 3, 220, line_of(&tMoves, m->moves[i]), TEXT, PD_NO_SHADOW);
++    snprintf(s, sizeof s, "PP %d", m->pp[i]);
++    pd_text_right(c, 306, y + 3, s, DIM, PD_NO_SHADOW);
++  }
++  pd_text(c, 8, 240 - 14, "Tap to go back", DIM, PD_NO_SHADOW);
++}
++
++static void draw_bag(struct pd_canvas *c) {
++  int n = g->pocketCount, w = 320 / n;
++  pd_fill(c, 0, HEAD + 1, 320, 21, 0x223047);
++  for (int p = 0; p < n; p++) {
++    if (p == pocket)
++      pd_fill(c, p * w, HEAD + 1, w, 21, LINE);
++    pd_text_mini(c, p * w + 3, HEAD + 6, g->pockets[p].name, p == pocket ? TEXT : DIM, PD_NO_SHADOW, 3, 4);
++  }
++  const int top = HEAD + 23, rowH = 18, rows = (240 - top) / rowH;
++  int count = bagCount[pocket];
++  if (scroll > count - rows)
++    scroll = count - rows;
++  if (scroll < 0)
++    scroll = 0;
++  if (!count)
++    pd_text(c, 12, top + 8, partyCount < 0 ? "Reading the bag..." : "Nothing in this pocket.", DIM, PD_NO_SHADOW);
++  for (int i = 0; i < rows && scroll + i < count; i++) {
++    const struct item *it = &bag[pocket][scroll + i];
++    int y = top + i * rowH;
++    if (i & 1)
++      pd_fill(c, 0, y, 320, rowH, 0x223047);
++    const char *nm = line_of(&tItems, it->id);
++    char fallback[16], cnt[16];
++    if (!*nm)
++      snprintf(fallback, sizeof fallback, "Item %d", it->id), nm = fallback;
++    pd_text_fit(c, 10, y + 2, 250, nm, TEXT, PD_NO_SHADOW);
++    snprintf(cnt, sizeof cnt, "x%d", it->count);
++    pd_text_right(c, 308, y + 2, cnt, DIM, PD_NO_SHADOW);
++  }
++  if (count > rows) { // where in the list: a thin bar on the right
++    int barH = (240 - top) * rows / count, barY = top + (240 - top - barH) * scroll / (count - rows);
++    pd_fill(c, 316, barY, 3, barH, DIM);
++  }
++}
++
++static uint32_t page[320 * 240];
++
++bool n3ds_companion_wants(int x, int y) { return g && (view != V_GAME || on_tab(x, y)); }
++
++void n3ds_companion_draw(uint32_t *px, int w, int h) {
++  if (!g || w < 160 || h < 120)
++    return;
++  if (view == V_GAME) { // the game's touch screen, with the companion's tab in the corner
++    for (int y = h - TAB_H * h / 240; y < h; y++)
++      for (int x = w - TAB_W * w / 320; x < w; x++) {
++        const int sx = x * 320 / w, sy = y * 240 / h, ty = sy - (240 - TAB_H), tx = sx - (320 - TAB_W);
++        bool edge = ty == 0 || tx == 0;
++        bool mark = (ty == 5 || ty == 9 || ty == 13) && tx >= 8 && tx < TAB_W - 8;
++        px[(size_t)y * w + x] = edge ? ACCENT : mark ? TEXT : PANEL;
++      }
++    return;
++  }
++  if (dirty) {
++    struct pd_canvas c;
++    pd_canvas_init(&c, 320, 240, page);
++    pd_fill(&c, 0, 0, 320, 240, BG);
++    draw_header(&c);
++    if (view == V_PARTY)
++      draw_party(&c);
++    else if (view == V_MON)
++      draw_mon(&c);
++    else
++      draw_bag(&c);
++    dirty = false;
++  }
++  for (int y = 0; y < h; y++)
++    for (int x = 0; x < w; x++)
++      px[(size_t)y * w + x] = page[(y * 240 / h) * 320 + x * 320 / w];
++}
+diff --git a/linux/n3ds_companion.h b/linux/n3ds_companion.h
+new file mode 100644
+index 0000000..9cbd59e
+--- /dev/null
++++ b/linux/n3ds_companion.h
+@@ -0,0 +1,26 @@
++/* Thor build: the 3DS companion (PARTY, a Pokemon's summary, BAG) on the bottom screen, opened from a tab in the corner
++ * of the game's touch screen. X / Y, their Legacy hacks, Omega Ruby / Alpha Sapphire, Sun / Moon. */
++#ifndef POCKET_N3DS_COMPANION_H
++#define POCKET_N3DS_COMPANION_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "n3ds_game.h"
++
++/* A game started from [rom] (its names are read from it); nothing for a game the companion doesn't know. */
++void n3ds_companion_start(const char *rom, uint64_t tid, const struct n3ds_mem *mem);
++void n3ds_companion_stop(void);
++bool n3ds_companion_known(void);
++/* The companion is up (the bottom screen is its, its touches too). */
++bool n3ds_companion_open(void);
++/* After each frame: the party and the bag read now and then while it's up. */
++void n3ds_companion_tick(void);
++/* A touch on the bottom screen, 320x240 points: true = the companion's (the game doesn't get it). */
++bool n3ds_companion_touch(int x, int y, bool down);
++/* A touch at (x, y) is the companion's: it's up, or that's its tab. */
++bool n3ds_companion_wants(int x, int y);
++/* The bottom screen's picture [w] x [h] (XRGB, at least 320x240): the companion over it, or its tab in the corner. */
++void n3ds_companion_draw(uint32_t *px, int w, int h);
++
++#endif
 diff --git a/linux/n3ds_files.c b/linux/n3ds_files.c
 new file mode 100644
 index 0000000..2847a15
