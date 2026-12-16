@@ -10,9 +10,13 @@ package thor
  *   stdout -> frontend: 'R' id n (addr len)*n   read memory        'M' id root      the loaded modules
  *                       'L' len utf8            a log line         'F'              a new picture in the shared file
  *                       'W' id addr len bytes   write memory (answered 'D' id 1 ok-byte)
+ *                       'T' down x y            the game's touch screen pressed at x y of 320 x 240 (or let go)
+ *                       'N' len utf8            a notice on the top screen
+ *                       'S' / 'O' id len path   a state saved to / loaded from path (answered 'D' id 1 ok-byte)
  *   stdin  <- frontend: 'D' id len bytes        a read's answer (len 0xFFFFFFFF: none)
  *                       'P' action x y          a finger on the bottom screen (0 down, 1 move, 2 up; its pixels)
  *                       'X'                     the game's X pressed (the X menu opening)
+ *                       'K'                     a state was loaded
  *                       'Q'                     the game is closing
  * Every number big-endian. The shared file: a 64-byte header (little-endian: seq, the buffer it's in, width, height,
  * the game screen's place x y w h, 1 while the game screen shows) and two pictures (XRGB words).
@@ -76,6 +80,7 @@ object Link {
     val pointers = ConcurrentLinkedQueue<Triple<Int, Float, Float>>()
     @Volatile var quit = false
     @Volatile var onX: () -> Unit = {}
+    @Volatile var onStateLoaded: () -> Unit = {}
 
     fun start() {
         Thread({
@@ -96,6 +101,7 @@ object Link {
                             pointers += Triple(action, x.toFloat(), y.toFloat())
                         }
                         'X' -> onX()
+                        'K' -> onStateLoaded()
                         'Q' -> break
                     }
                 }
@@ -105,13 +111,15 @@ object Link {
         }, "link-in").apply { isDaemon = true }.start()
     }
 
-    private fun ask(write: (Int) -> Unit): ByteArray? {
+    private fun ask(write: (Int) -> Unit): ByteArray? = ask(2, write)
+
+    private fun ask(seconds: Long, write: (Int) -> Unit): ByteArray? {
         if (quit) return null
         val id = ids.getAndIncrement()
         val f = CompletableFuture<ByteArray?>()
         waiting[id] = f
         synchronized(out) { write(id); out.flush() }
-        return try { f.get(2, TimeUnit.SECONDS) } catch (_: Exception) { waiting.remove(id); null }
+        return try { f.get(seconds, TimeUnit.SECONDS) } catch (_: Exception) { waiting.remove(id); null }
     }
 
     /** N3dsNative.readMemory's: (address, length) pairs, their bytes one after another; null without a game. */
@@ -130,6 +138,23 @@ object Link {
         out.writeByte('W'.code); out.writeInt(id); out.writeInt(address); out.writeInt(data.size); out.write(data)
     }?.let { it.size == 1 && it[0].toInt() == 1 } == true
 
+    /** The game's touch screen pressed at ([x], [y]) of its 320 x 240, or let go (N3dsBattleTaps' touch). */
+    fun touch(down: Boolean, x: Int, y: Int) = synchronized(out) {
+        out.writeByte('T'.code); out.writeByte(if (down) 1 else 0); out.writeInt(x); out.writeInt(y); out.flush()
+    }
+
+    /** A notice on the top screen (the app's HUD message). */
+    fun notice(s: String) = synchronized(out) {
+        val b = s.encodeToByteArray()
+        out.writeByte('N'.code); out.writeInt(b.size); out.write(b); out.flush()
+    }
+
+    /** The game's state saved to / loaded from [path] by the frontend, between two frames; false where it failed. */
+    fun state(save: Boolean, path: String): Boolean = ask(30) { id ->
+        val b = path.encodeToByteArray()
+        out.writeByte(if (save) 'S'.code else 'O'.code); out.writeInt(id); out.writeInt(b.size); out.write(b)
+    }?.let { it.size == 1 && it[0].toInt() == 1 } == true
+
     fun frame() = synchronized(out) { out.writeByte('F'.code); out.flush() }
 
     fun log(s: String) = synchronized(out) {
@@ -146,6 +171,10 @@ fun readInt(addr: Int): Int? = Link.readMemory(intArrayOf(addr, 4))?.takeIf { it
 class Session(val rom: File, val titleId: Long, private val appFiles: File) {
     private val layout = N3dsLayout.forTitle(titleId)
     var snapshot by mutableStateOf(SnapshotView(connected = true, game = N3dsCart.kindOf(titleId)))
+        private set
+    /** Each new snapshot, as the app's onSnapshot (its n3dsObserve): set by main. */
+    @Volatile var observe: (SnapshotView) -> Unit = {}
+    private fun show(v: SnapshotView) { snapshot = v; observe(v) }
     private var frames = 0L
     private fun log(s: String) = Link.log(s)
     private fun now() = System.currentTimeMillis()
@@ -535,7 +564,12 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
         } else if (key != foeKey && foe.source != 0) {
             Gen6Reader.foeSide(config, foe, gameMemory)?.let { foeSide = it; foeKey = key; sideChanged = true }
         }
-        val ownChanged = readOwn(config, now?.players.orEmpty())
+        val players = now?.players.orEmpty()
+        val outNow = players.map { it.source }
+        if (players.isEmpty()) { if (partyOrder.order.isNotEmpty()) partyOrder.reset() }
+        else if (0 !in outNow && outNow != partyOrder.out)
+            Gen6Reader.playerList(config, players[0], gameMemory)?.let { partyOrder.update(it, outNow) }
+        val ownChanged = readOwn(config, players)
         if (now == battle && !sideChanged && !ownChanged) return
         if (now != null) { moveData; personalData }
         battle = now
@@ -568,6 +602,25 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
     }
 
     val readsFoe: Boolean = Gen6Reader.configFor(titleId)?.foeRecords == true
+
+    // ---- the battle strip's picks (N3dsSession's battleTaps): the game's own touch-screen buttons pressed ----------
+    val battleTaps = com.pokedaisy.app.n3ds.N3dsBattleTaps(
+        { battle?.input ?: com.pokedaisy.app.companion.data.BATTLE_INPUT_NONE }, { down, x, y -> Link.touch(down, x, y) },
+        com.pokedaisy.app.n3ds.N3dsBattleTaps.forTitle(titleId),
+        log = { log(it) },
+        second = { battle?.let { b -> b.asking == 1 && b.players.size > 1 && b.input == com.pokedaisy.app.companion.data.BATTLE_INPUT_ACTION_SELECT } == true })
+    private val partyOrder = com.pokedaisy.app.n3ds.N3dsPartyOrder()
+    val canSwitch: Boolean get() = battleTaps.canSwitch && partyOrder.order.size > 1 &&
+        battle?.input.let { it == com.pokedaisy.app.companion.data.BATTLE_INPUT_ACTION_SELECT || it == com.pokedaisy.app.companion.data.BATTLE_INPUT_MOVE_SELECT }
+    fun switchTo(personality: Long, slot: Int = -1) {
+        val config = config ?: return
+        fun isIt(obj: Int) = Gen6Reader.paramMon(config, obj, gameMemory)?.encryptionConstant == personality
+        battleTaps.switchTo {
+            val order = partyOrder.order
+            val own = ownObjects.getOrNull(slot)?.takeIf { it in order && isIt(it) }
+            (if (own != null) order.indexOf(own) else order.indexOfFirst(::isIt)).takeIf { it >= 0 && order[it] !in partyOrder.out }
+        }
+    }
     @Volatile private var foeSide: Gen6Reader.FoeSide? = null
     private var foeKey: List<Triple<Int, Int, Int>>? = null
     @Volatile private var playerId: Pair<Int, Int>? = null
@@ -603,7 +656,7 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
 
     private fun publishBattle() {
         val view = lastView ?: return
-        snapshot = withBattle(view)
+        show(withBattle(view))
     }
 
     @Volatile private var lastView: SnapshotView? = null
@@ -857,7 +910,7 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
                     val spot = mapRead?.let { m -> if (trainer?.female == true && girlPin != null && m.pin == townMap?.pinAsset) m.copy(pin = girlPin) else m }
                     mapHere = spot
                     com.pokedaisy.app.companion.ui.XyMapNow.spot = spot
-                    snapshot = shown
+                    show(shown)
                 }
             }
             try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
@@ -938,6 +991,77 @@ class ThorItemUse(private val session: Session, private val prefs: com.pokedaisy
         job(com.pokedaisy.app.companion.data.CenterResult.FAILED, done) { it.forget(slot, personality, moveIndex, move) }
 }
 
+// ---- SHINY ALERT, SHINY HUNT, SPOILERS, NUZLOCKE and BOSS RETRY: GameRuntime's startExternal / observeExternal and the
+// activity's n3dsObserve, for this game (kept under its title id, as the app keeps a 3DS game's) ----------------------
+
+class Trackers(private val prefs: com.pokedaisy.app.Prefs, private val session: Session, titleId: Long, private val scratch: File) {
+    private val key = "%016x".format(titleId)
+    val shinyAlert = com.pokedaisy.app.companion.GameShinyAlert(prefs)
+    val battleRetry = com.pokedaisy.app.companion.GameBattleRetry(prefs)
+    private val nuzlockeGame: Int = com.pokedaisy.app.companion.Nuzlocke.start(prefs, key)
+    private val huntGame: Int? = if (com.pokedaisy.app.companion.FlaggedFeatures.shinyHunt) com.pokedaisy.app.companion.ShinyHunts.start(prefs, key) else null
+    private val spoilerGame: Int? = if (com.pokedaisy.app.companion.FlaggedFeatures.spoilerFree) com.pokedaisy.app.companion.Spoilers.start(prefs, key) else null
+    private val retryFile = File(scratch, "retry-$key.state")
+
+    init {
+        battleRetry.reset()
+        shinyAlert.start(key)
+    }
+
+    val nuzlockeSupported get() = session.snapshot.let { !it.unsupported && com.pokedaisy.app.companion.Nuzlocke.supports(it.game) } && session.readsFoe
+
+    /** n3dsObserve: on each snapshot. */
+    fun observe(snapshot: SnapshotView) {
+        val reads = session.readsFoe
+        if (reads && snapshot.inBattle && snapshot.isTrainerBattle == null) return
+        if (huntGame != null) com.pokedaisy.app.companion.ShinyHunts.gameOdds = 4096
+        val hunted = huntGame?.let { com.pokedaisy.app.companion.ShinyHunts.onSample(it, snapshot, reads) }
+        hunted?.let { found -> Link.notice(found.message()) }
+        spoilerGame?.let { com.pokedaisy.app.companion.Spoilers.onSample(it, snapshot) }
+        shinyAlert.observe(snapshot, reads)?.let { alert ->
+            if (huntGame != null) com.pokedaisy.app.companion.ShinyHunts.shinyShown(snapshot.inBattle)
+            if (hunted == null && com.pokedaisy.app.companion.ShinyHunts.active == null) Link.notice(alert.message())
+        }
+        val notices = com.pokedaisy.app.companion.Nuzlocke.onSample(nuzlockeGame, snapshot)
+        if (notices.isNotEmpty()) Link.notice(notices.joinToString("\n"))
+        if (reads) battleRetry.observe(snapshot, true) { captureRetry() }
+    }
+
+    /** n3dsCaptureRetry: the state at a trainer battle's start, saved by the frontend (the last one's file goes first). */
+    private fun captureRetry(): Boolean {
+        retryFile.parentFile?.mkdirs()
+        retryFile.delete()
+        Thread({ if (!Link.state(true, retryFile.absolutePath)) retryFile.delete() }, "retry-save").apply { isDaemon = true }.start()
+        return true
+    }
+
+    /** answerBattleRetry / n3dsLoadRetry. */
+    fun answer(retry: Boolean) {
+        if (!battleRetry.answer(retry)) return
+        Thread({
+            val ok = retryFile.isFile && Link.state(false, retryFile.absolutePath)
+            if (!ok) Link.notice(com.pokedaisy.app.companion.i18n.tr("Can't go back to that battle"))
+        }, "retry-load").apply { isDaemon = true }.start()
+    }
+
+    /** externalStateLoaded: a state was loaded (the player's or RETRY's). */
+    fun stateLoaded() {
+        huntGame?.let(com.pokedaisy.app.companion.ShinyHunts::stateLoaded)
+        battleRetry.reset()
+    }
+}
+
+/** The activity's battleInput for a 3DS game: the game's own buttons pressed (N3dsBattleTaps). */
+class ThorBattleInput(private val session: Session) : com.pokedaisy.app.companion.BattleInput {
+    override val busy get() = session.battleTaps.busy
+    override fun selectAction(actionIndex: Int) { session.battleTaps.selectAction(actionIndex) }
+    override fun selectMove(moveIndex: Int) { session.battleTaps.selectMove(moveIndex) }
+    override fun back() { session.battleTaps.back() }
+    override val canSwitch get() = session.canSwitch
+    override fun switchTo(personality: Long) = switchTo(personality, -1)
+    override fun switchTo(personality: Long, slot: Int) { session.switchTo(personality, slot) }
+}
+
 // ---- the companion's settings, kept like the app's (its Prefs over a file of our own) ----------------------------------
 
 class FileStore(private val file: File) : com.pokedaisy.app.companion.PreferenceStore {
@@ -982,7 +1106,7 @@ class FileStore(private val file: File) : com.pokedaisy.app.companion.Preference
     }
 }
 
-class ThorSettings(private val prefs: com.pokedaisy.app.Prefs, private val rom: File, private val session: Session) :
+class ThorSettings(private val prefs: com.pokedaisy.app.Prefs, private val rom: File, private val session: Session, private val trackers: Trackers) :
     com.pokedaisy.app.companion.CompanionSettings,
     com.pokedaisy.app.companion.StoredCompanionSettings by com.pokedaisy.app.companion.PrefsCompanionSettings(prefs) {
     override val gameName get() = rom.nameWithoutExtension
@@ -999,6 +1123,17 @@ class ThorSettings(private val prefs: com.pokedaisy.app.Prefs, private val rom: 
     override val repelRefill get() = prefs.repelRefill
     override fun setRepelRefill(on: Boolean) { prefs.repelRefill = on }
     override val repelRefillSupported get() = session.repelKnown
+    override val shinyAlert get() = prefs.shinyAlert
+    override fun setShinyAlert(on: Boolean) { trackers.shinyAlert.set(on) }
+    override val shinyHuntCount get() = trackers.shinyAlert.count
+    override val shinyAlertSupported get() = session.readsFoe
+    override val battleRetryAsking get() = trackers.battleRetry.asking
+    override val battleRetry get() = prefs.battleRetry
+    override fun setBattleRetry(on: Boolean) { trackers.battleRetry.set(on) }
+    override fun answerBattleRetry(retry: Boolean) { trackers.answer(retry) }
+    override val nuzlockeSupported get() = trackers.nuzlockeSupported
+    override val nuzlocke get() = com.pokedaisy.app.companion.Nuzlocke.on
+    override fun setNuzlocke(on: Boolean) { com.pokedaisy.app.companion.Nuzlocke.setOn(on) }
 }
 
 // ---- the bottom screen --------------------------------------------------------------------------------------------------
@@ -1064,8 +1199,12 @@ fun main(args: Array<String>) {
     session.wantsWild = { prefs.wildEncounters > 0 }
     session.wantsRefill = { prefs.repelRefill }
     Link.onX = { session.xPressedAt = System.currentTimeMillis() }
+    val trackers = Trackers(prefs, session, titleId, File(System.getProperty("scratch")))
+    session.observe = { v -> Main.post { trackers.observe(v) } }
+    Link.onStateLoaded = { Main.post { trackers.stateLoaded() } }
     session.start()
-    val settings = ThorSettings(prefs, rom, session)
+    val settings = ThorSettings(prefs, rom, session, trackers)
+    val battleInput = ThorBattleInput(session)
     val itemUse = ThorItemUse(session, prefs)
     val frames = Frames(args[2], w, h)
     // The Thor's bottom screen as the app draws it there: 1240 x 1080 at 2.625.
@@ -1078,7 +1217,7 @@ fun main(args: Array<String>) {
             showCompanion = showCompanion,
             onSwitch = { on -> showCompanion = on; prefs.dsBottomCompanion = on },
             companion = {
-                com.pokedaisy.app.companion.ui.CompanionScreen(session.snapshot, null, settings, null, back = back, itemUse = itemUse)
+                com.pokedaisy.app.companion.ui.CompanionScreen(session.snapshot, null, settings, battleInput, back = back, itemUse = itemUse)
             },
             screen = { m -> Box(m.fillMaxSize().background(Color.Black).onGloballyPositioned { gameRect = it.boundsInRoot() }) },
         )
