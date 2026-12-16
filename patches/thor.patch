@@ -433,7 +433,7 @@ index c74d93c50..78b6bc755 100644
    if(!stageReady){
      choose_layout();
 diff --git a/linux/main.c b/linux/main.c
-index a2f51f20b..e8e5acfa5 100644
+index a2f51f20b..8011df963 100644
 --- a/linux/main.c
 +++ b/linux/main.c
 @@ -49,7 +49,10 @@
@@ -1348,7 +1348,16 @@ index a2f51f20b..e8e5acfa5 100644
        notice("REWIND is off: turn it on in the menu");
      // The host menu's mouse: a click picks the row under it, the wheel moves the cursor. A press and release may come
      // in one frame (a tap): the menu's touch state keeps the row between them.
-@@ -6320,7 +6891,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6304,6 +6875,8 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+ #endif
+       gameKeys = joypad((held & ~hotkeyMask & ~((1u << MENU) | (1u << FFKEY) | (1u << RWKEY))) | modifierPulse) |
+                  (web_running() ? web_game_buttons() : 0);
++    if (coreIs3ds)
++      n3ds_host_keys((gameKeys >> RETRO_DEVICE_ID_JOYPAD_X) & 1);
+     // The core's memory only exists once its emulation thread has started, so switch XD's code on at the first frame
+     // that can take it (the local game INI holds it; retro_cheat_set finds it by its lines). Once a game: gcCheatApplied
+     // starts false in each run_game (a static kept it set, and the next XD opened without its code).
+@@ -6320,7 +6893,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      if (rewinding) {
        muted = true;
        if (rewind_pop())
@@ -1357,7 +1366,7 @@ index a2f51f20b..e8e5acfa5 100644
        else
          rewinding = false;
  #ifdef PD_RETROACHIEVEMENTS
-@@ -6339,7 +6910,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6339,7 +6912,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
        }
  #endif
        for (int i = 0; i < runs && running; i++) {
@@ -1366,7 +1375,7 @@ index a2f51f20b..e8e5acfa5 100644
  #ifdef PD_RETROACHIEVEMENTS
          pd_ra_frame(raCheats); // idle while a cheat is loaded: no unlocks with one in
  #endif
-@@ -6487,6 +7058,11 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6487,6 +7060,11 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    pd_ra_game_stop();
  #endif
    web_clear_frame(); // no companion of this game's stays on the page after it closes
@@ -1378,7 +1387,7 @@ index a2f51f20b..e8e5acfa5 100644
    core.unload_game();
    hw_close();
  #ifdef POCKET_VULKAN
-@@ -6500,7 +7076,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6500,7 +7078,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    // pair file's saves itself as it closes): resume_matches_save.
    if (resumeSaved)
      resume_stamp_write(resumeState, sav, pairFile ? path : NULL);
@@ -1387,7 +1396,7 @@ index a2f51f20b..e8e5acfa5 100644
    coreIsN3ds = false;
    coreIsDs = false;
    free(rom);
-@@ -7291,6 +7867,7 @@ static void library_present(struct pd_menu *page) {
+@@ -7291,6 +7869,7 @@ static void library_present(struct pd_menu *page) {
    SDL_RenderClear(renderer);
    pd_canvas_init(&overlay, w, h, overlayPx);
    library_draw(&overlay);
@@ -1395,7 +1404,7 @@ index a2f51f20b..e8e5acfa5 100644
    if (page) {
      // The list dimmed behind it, as the game list's own windows dim it.
      pd_unclip(&overlay); // the list's own drawing may have left a clip: the dim covers the whole picture
-@@ -7441,7 +8018,341 @@ static void exe_dir(const char *argv0) {
+@@ -7441,7 +8020,341 @@ static void exe_dir(const char *argv0) {
  #endif
    snprintf(exeDir, sizeof exeDir, "%s", p);
  }
@@ -1737,7 +1746,7 @@ index a2f51f20b..e8e5acfa5 100644
  #ifdef PD_UWP
    /* A packaged app has no console and can write nothing beside its exe: DATA (roms, saves, states, host.ini) lives in
     * the app's local folder, and stderr, where the host says what it is doing, goes to a file there. The cores stay in
-@@ -7606,10 +8517,39 @@ int main(int argc, char **argv) {
+@@ -7606,10 +8519,39 @@ int main(int argc, char **argv) {
                    !strcmp(driver, "cocoa"));
    pd_pick_init(windowedHost);
    bool fullscreen = hostSet.fullscreen || getenv("POCKET_FULLSCREEN") != NULL || gamescope;
@@ -1778,7 +1787,7 @@ index a2f51f20b..e8e5acfa5 100644
      fullscreen = false;
    // POCKET_WINDOW=WxH: a window the size of a device's panel, for trying a layout on a desktop.
    int winW = W, winH = H;
-@@ -7624,7 +8564,9 @@ int main(int argc, char **argv) {
+@@ -7624,7 +8566,9 @@ int main(int argc, char **argv) {
      window_first_place(winW, winH, &winX, &winY);
    // On a desktop the fullscreen setting is the desktop's own mode (F11 switches it back and forth); a handheld's
    // framebuffer and gamescope keep the display mode they always had.
@@ -1789,7 +1798,7 @@ index a2f51f20b..e8e5acfa5 100644
    window = SDL_CreateWindow(PD_HOST_NAME, winX, winY, fullscreen ? display.w : winW, fullscreen ? display.h : winH,
                              (fullscreen ? (windowedHost ? fullFlag | SDL_WINDOW_RESIZABLE : fullFlag) : SDL_WINDOW_RESIZABLE)
  #ifdef __APPLE__
-@@ -7651,6 +8593,30 @@ int main(int argc, char **argv) {
+@@ -7651,6 +8595,30 @@ int main(int argc, char **argv) {
    SDL_RendererInfo rendererInfo;
    if (!SDL_GetRendererInfo(renderer, &rendererInfo))
      fprintf(stderr, "Video backend: %s\n", rendererInfo.name);
@@ -1820,7 +1829,7 @@ index a2f51f20b..e8e5acfa5 100644
  #ifdef _WIN32
    // The mouse taps the library and the app's own overlays: its cursor stays on screen.
    SDL_ShowCursor(SDL_ENABLE);
-@@ -7676,6 +8642,21 @@ int main(int argc, char **argv) {
+@@ -7676,6 +8644,21 @@ int main(int argc, char **argv) {
      if (SDL_IsGameController(i))
        controller_added(i);
    SDL_Joystick *js = !controller && rawTrimui && SDL_NumJoysticks() ? SDL_JoystickOpen(0) : NULL;
@@ -1842,7 +1851,7 @@ index a2f51f20b..e8e5acfa5 100644
  #ifdef POCKET_CLOUD
    cloud_host_init(root, savesDir, POCKET_VERSION, cloud_backup);
  #endif
-@@ -8053,6 +9034,7 @@ int main(int argc, char **argv) {
+@@ -8053,6 +9036,7 @@ int main(int argc, char **argv) {
      SDL_DestroyTexture(overlayTexture);
    if (lcdTexture)
      SDL_DestroyTexture(lcdTexture);
@@ -2154,10 +2163,10 @@ index 000000000..4717759da
 +#endif
 diff --git a/linux/n3ds_host.c b/linux/n3ds_host.c
 new file mode 100644
-index 000000000..f67f39e85
+index 000000000..69f1248b7
 --- /dev/null
 +++ b/linux/n3ds_host.c
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,309 @@
 +/* Thor build: the Android app's own 3DS companion on the bottom screen. A Java process (companion3ds/, built from the
 + * app's sources with upstream's ui-preview) draws the whole bottom screen: the companion, or the game's touch screen's
 + * place with COMPANION / GAME SCREEN under it, as the app lays out a DS / 3DS game's second display. It asks this process
@@ -2353,6 +2362,22 @@ index 000000000..f67f39e85
 +    send_all(names, len);
 +    return 9;
 +  }
++  case 'W': { // 'W' id addr len bytes: written into the game's memory; answered 'D' id 1 (1 written, 0 not)
++    if (n < 13)
++      return 0;
++    uint32_t len = get32(p + 9);
++    if (len > sizeof inBuf - 13)
++      return n;
++    if (n < 13 + len)
++      return 0;
++    unsigned char reply[10];
++    reply[0] = 'D';
++    memcpy(reply + 1, p + 1, 4);
++    put32(reply + 5, 1);
++    reply[9] = mem.write && len && mem.write(get32(p + 5), p + 13, len) ? 1 : 0;
++    send_all(reply, 10);
++    return 13 + len;
++  }
 +  case 'L': {
 +    if (n < 5)
 +      return 0;
@@ -2369,6 +2394,15 @@ index 000000000..f67f39e85
 +  default:
 +    return n; // out of step: what's here is dropped
 +  }
++}
++
++void n3ds_host_keys(bool x) {
++  static bool was;
++  if (x && !was && n3ds_host_running()) { // the X menu's press (the app's xPressedAt)
++    unsigned char k = 'X';
++    send_all(&k, 1);
++  }
++  was = x;
 +}
 +
 +void n3ds_host_service(void) {
@@ -2444,10 +2478,10 @@ index 000000000..f67f39e85
 +}
 diff --git a/linux/n3ds_host.h b/linux/n3ds_host.h
 new file mode 100644
-index 000000000..9151ca7ce
+index 000000000..e216dfb33
 --- /dev/null
 +++ b/linux/n3ds_host.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,28 @@
 +/* Thor build: the Android app's 3DS companion (a Java process, companion3ds/) drawing the bottom screen. */
 +#ifndef POCKET_N3DS_HOST_H
 +#define POCKET_N3DS_HOST_H
@@ -2466,6 +2500,8 @@ index 000000000..9151ca7ce
 +bool n3ds_host_up(void);
 +/* Between two frames: its memory reads answered. */
 +void n3ds_host_service(void);
++/* The game's X this frame: its press is told to the companion (the X menu's opening). */
++void n3ds_host_keys(bool x);
 +/* The bottom screen's picture into [out] (w x h): its picture, the game's touch screen [game] (gw x gh, [gpitch] words a
 + * row) drawn into the game screen's place while that shows. false = nothing from it yet. */
 +bool n3ds_host_picture(uint32_t *out, int w, int h, const uint32_t *game, int gw, int gh, int gpitch);

@@ -9,8 +9,10 @@ package thor
  * The frontend runs the game. This process asks it for the game's memory and draws the bottom screen:
  *   stdout -> frontend: 'R' id n (addr len)*n   read memory        'M' id root      the loaded modules
  *                       'L' len utf8            a log line         'F'              a new picture in the shared file
+ *                       'W' id addr len bytes   write memory (answered 'D' id 1 ok-byte)
  *   stdin  <- frontend: 'D' id len bytes        a read's answer (len 0xFFFFFFFF: none)
  *                       'P' action x y          a finger on the bottom screen (0 down, 1 move, 2 up; its pixels)
+ *                       'X'                     the game's X pressed (the X menu opening)
  *                       'Q'                     the game is closing
  * Every number big-endian. The shared file: a 64-byte header (little-endian: seq, the buffer it's in, width, height,
  * the game screen's place x y w h, 1 while the game screen shows) and two pictures (XRGB words).
@@ -42,6 +44,10 @@ import com.pokedaisy.app.n3ds.Gen6Zones
 import com.pokedaisy.app.n3ds.N3dsCart
 import com.pokedaisy.app.n3ds.N3dsCompanionData
 import com.pokedaisy.app.n3ds.N3dsLayout
+import com.pokedaisy.app.n3ds.N3dsBag
+import com.pokedaisy.app.n3ds.N3dsParty
+import com.pokedaisy.app.n3ds.N3dsRepelRefill
+import com.pokedaisy.app.n3ds.N3dsWild
 import com.pokedaisy.app.n3ds.SmTownMap
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -69,6 +75,7 @@ object Link {
     private val waiting = ConcurrentHashMap<Int, CompletableFuture<ByteArray?>>()
     val pointers = ConcurrentLinkedQueue<Triple<Int, Float, Float>>()
     @Volatile var quit = false
+    @Volatile var onX: () -> Unit = {}
 
     fun start() {
         Thread({
@@ -88,6 +95,7 @@ object Link {
                             val y = input.readInt()
                             pointers += Triple(action, x.toFloat(), y.toFloat())
                         }
+                        'X' -> onX()
                         'Q' -> break
                     }
                 }
@@ -116,6 +124,11 @@ object Link {
     fun modules(root: Int): String? = ask { id ->
         out.writeByte('M'.code); out.writeInt(id); out.writeInt(root)
     }?.decodeToString()
+
+    /** N3dsNative.writeMemory's: [data] at [address]; false where it wasn't written. */
+    fun writeMemory(address: Int, data: ByteArray): Boolean = ask { id ->
+        out.writeByte('W'.code); out.writeInt(id); out.writeInt(address); out.writeInt(data.size); out.write(data)
+    }?.let { it.size == 1 && it[0].toInt() == 1 } == true
 
     fun frame() = synchronized(out) { out.writeByte('F'.code); out.flush() }
 
@@ -164,15 +177,271 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
         log("3ds game: not where it's mapped (an update?): data %+d, module 0x%08X (mapped 0x%08X)".format(dataShift, next.staticModule, c.staticModule))
     }
 
-    // The scene thread's battle part (the field picture, the HUD's hold and ZOOM are the frontend's).
+    // ---- the scene (N3dsSession's scene thread: the field, the X menu, the game holding the player) -----------------
+
+    @Volatile var scene: Gen6Reader.Scene = Gen6Reader.Scene.FIELD
+        private set
+    @Volatile var fieldHeld = false
+        private set
+    private var freeReads = 0
+    /** The X menu's press, told by the frontend ('X'): the app's xPressedAt. */
+    @Volatile var xPressedAt = 0L
+
+    private fun fieldMenu(config: Gen6Reader.Config): ByteArray? {
+        if (config.fieldMenuWord != 0) {
+            val menu = Gen6Reader.chained(config.fieldMenuWord, config.fieldMenuPath, ::readInt) ?: return null
+            val hold = Gen6Reader.chained(config.fieldHold, config.fieldHoldPath, ::readInt) ?: return null
+            return Link.readMemory(intArrayOf(menu, 1, hold, 1))
+        }
+        if (config.fieldMenuRoot == 0) return null
+        val root = Link.readMemory(intArrayOf(config.fieldMenuRoot, 4))?.takeIf { it.size == 4 } ?: return null
+        val obj = java.nio.ByteBuffer.wrap(root).order(ByteOrder.LITTLE_ENDIAN).getInt(0)
+        if (obj !in 0x08000000 until 0x0A000000) return null
+        return Link.readMemory(intArrayOf(obj + config.fieldMenuOffset, Gen6Reader.FIELD_MENU_BYTES))
+    }
+
+    /** WILD ENCOUNTERS ([N3dsWild]): the player's setting. */
+    @Volatile var wantsWild: () -> Boolean = { true }
+    val wildSupported: Boolean get() = N3dsWild.tableFor(Gen6Reader.configFor(titleId)) != null
+    private var wildAt = 0
+    private var wildLookedAt = 0L
+
+    private fun keepWild(t: N3dsWild.Table) {
+        fun at(a: Int) = Link.readMemory(intArrayOf(a, t.bytes.size))?.takeIf { it.size == t.bytes.size }
+        fun known(b: ByteArray?) = b != null && (b.contentEquals(t.bytes) || b.contentEquals(t.off))
+        if (wildAt == 0) wildAt = t.address
+        var cur = at(wildAt)
+        if (!known(cur)) {
+            val ms = now()
+            if (ms - wildLookedAt < 2000L) return
+            wildLookedAt = ms
+            val from = t.address - N3dsWild.WINDOW
+            val around = Link.readMemory(intArrayOf(from, 2 * N3dsWild.WINDOW)) ?: return
+            wildAt = N3dsWild.find(t, from, around) ?: return
+            cur = at(wildAt)
+        }
+        val on = wantsWild()
+        val want = N3dsWild.change(t, cur ?: return, on) ?: return
+        val ok = Link.writeMemory(wildAt, want)
+        log("3ds wild encounters ${if (on) "on" else "off"}: ${if (ok) "set" else "not written"}")
+    }
+
+    // The scene thread: the scene, the hold, WILD ENCOUNTERS, the battle, AUTO REFILL's watch.
     private fun scenes() {
+        var seen: Gen6Reader.Scene? = null
+        var streak = 0
+        var sceneTold = false
         while (!Link.quit) {
             val config = config
             if (config != null && config.staticModule != 0) {
                 val modules = Link.modules(config.staticModule)
-                if (modules != null) readBattle(config, if (modules.split('\n').contains(config.battleModule)) modules else null)
+                if (modules != null) {
+                    val list = modules.split('\n')
+                    val onField = list.contains(config.fieldModule)
+                    if (onField) N3dsWild.tableFor(config)?.let { keepWild(it) }
+                    val menu = if (onField) fieldMenu(config) else null
+                    val read = Gen6Reader.menuFromX(config, scene, Gen6Reader.sceneOf(modules, menu, config), now() - xPressedAt)
+                    streak = if (read == seen) streak + 1 else 1
+                    val needed = when {
+                        scene == Gen6Reader.Scene.SCREEN && read == Gen6Reader.Scene.FIELD -> 11
+                        scene == Gen6Reader.Scene.MENU && read == Gen6Reader.Scene.FIELD -> 3
+                        else -> 2
+                    }
+                    if (read != null && (read != scene || !sceneTold) && streak >= needed) {
+                        scene = read
+                        sceneTold = true
+                        log("scene: $read")
+                    }
+                    seen = read
+                    val holdAt = if (onField && config.fieldHold != 0) Gen6Reader.chained(config.fieldHold, config.fieldHoldPath, ::readInt) else null
+                    val heldNow = holdAt != null &&
+                        (Link.readMemory(intArrayOf(holdAt, 4))?.takeIf { it.size == 4 }?.let { Gen6Reader.holdsField(config, it[0].toInt()) } == true)
+                    freeReads = if (heldNow) 0 else freeReads + 1
+                    fieldHeld = heldNow || freeReads < 3
+                    readBattle(config, if (list.contains(config.battleModule)) modules else null)
+                    watchRepel(config)
+                }
             }
             try { Thread.sleep(100) } catch (_: InterruptedException) { break }
+        }
+    }
+
+    // ---- AUTO REFILL (N3dsSession.watchRepel / refillRepel and the activity's n3dsAutoRefill) ------------------------
+
+    @Volatile var wantsRefill: () -> Boolean = { false }
+    private var repelTold = 0
+    private var repelPrevious = 0
+    private var repelKind: Int? = null
+
+    val repelKnown: Boolean get() = config?.takeIf { it.shift == 0 }?.save?.let { it.repel >= 0 } == true
+
+    private fun watchRepel(config: Gen6Reader.Config) {
+        if (scene != Gen6Reader.Scene.FIELD || fieldHeld || battle != null || (lastView?.repelSteps ?: 0) == 0) { repelTold = 0; return }
+        val steps = readRepel(config) ?: return
+        if (steps != repelTold && steps in 1..com.pokedaisy.app.companion.data.RepelRefill.REFILL_AT) autoRefill(steps)
+        repelTold = steps
+    }
+
+    private fun autoRefill(steps: Int) {
+        val snap = lastView ?: return
+        val kinds = com.pokedaisy.app.companion.data.GEN4_REPEL_KINDS
+        if (steps == 0) repelKind = null
+        else if (repelPrevious == 0) repelKind = com.pokedaisy.app.companion.data.RepelRefill.kindOf(kinds, steps)
+        repelPrevious = steps
+        if (battle != null || steps !in 1..com.pokedaisy.app.companion.data.RepelRefill.REFILL_AT) return
+        if (!wantsRefill()) return
+        val next = com.pokedaisy.app.companion.data.RepelRefill.pick(kinds, { id -> snap.items.any { it.itemId == id && it.quantity > 0 } }, repelKind) ?: return
+        if (runCatching { refillRepel(next.first, next.second) }.getOrDefault(false)) repelKind = next.first
+    }
+
+    fun refillRepel(item: Int, steps: Int): Boolean = synchronized(bagLock) {
+        val c = config?.takeIf { it.shift == 0 } ?: return false
+        val blocks = c.save?.takeIf { it.repel >= 0 } ?: return false
+        if (scene != Gen6Reader.Scene.FIELD || fieldHeld || battle != null) return false
+        val pocket = c.pockets.firstOrNull { it.companionPocket == com.pokedaisy.app.companion.data.POCKET_ITEMS } ?: return false
+        val pocketAt = c.bag + pocket.offset
+        val counter = Link.readMemory(intArrayOf(c.bag + blocks.repel, 2)) ?: return false
+        val entries = Link.readMemory(intArrayOf(pocketAt, pocket.capacity * 4)) ?: return false
+        val plan = N3dsRepelRefill.plan(counter + entries, pocket.capacity, c.bagGen7, item, steps * blocks.repelPerStep,
+            atMost = com.pokedaisy.app.companion.data.RepelRefill.REFILL_AT * blocks.repelPerStep, max = blocks.repelMax) ?: return false
+        if (!Link.writeMemory(pocketAt + plan.pocketFrom, plan.pocketBytes)) return false
+        val ok = Link.writeMemory(c.bag + blocks.repel, plan.count)
+        log("3ds auto refill: item $item, +$steps steps, ${if (ok) "written" else "count not written"}")
+        return ok
+    }
+
+    // ---- the bag on the party ([N3dsBag]) and the party itself ([N3dsParty]): N3dsSession's, N3dsNative -> Link -------
+
+    private val itemData by lazy { com.pokedaisy.app.n3ds.Gen6Items.load(rom, layout) }
+    @Volatile private var itemsRead: List<com.pokedaisy.app.n3ds.Gen6Items.Item>? = null
+    private fun readItems() { if (itemsRead == null && moveData != null) itemsRead = itemData }
+
+    fun canUse(id: Int): Boolean = N3dsBag.canUse(itemsRead, id)
+    fun picksMove(id: Int): Boolean = N3dsBag.picksMove(itemsRead, id)
+    fun canHold(id: Int): Boolean = N3dsBag.canHold(itemsRead, id)
+    val bagWorks: Boolean get() = itemsRead != null
+
+    private val freeField: Boolean get() = scene == Gen6Reader.Scene.FIELD && !fieldHeld && battle == null
+
+    private fun basePp(move: Int) = moveData?.getOrNull(move)?.pp ?: 0
+
+    private fun bagState(): N3dsBag.State? =
+        Gen6Reader.configFor(titleId)?.let { c -> N3dsBag.state(c, Link.readMemory(N3dsBag.ranges(c))) }
+
+    private fun notNow() = if (battle != null) com.pokedaisy.app.companion.data.ItemUseResult.IN_BATTLE else com.pokedaisy.app.companion.data.ItemUseResult.NOT_NOW
+
+    fun itemTargets(id: Int, give: Boolean): com.pokedaisy.app.companion.data.PartyTargets {
+        val items = itemsRead
+        if (!freeField) return com.pokedaisy.app.companion.data.PartyTargets(notNow())
+        val s = bagState()
+        if (items == null || s == null) return com.pokedaisy.app.companion.data.PartyTargets(com.pokedaisy.app.companion.data.ItemUseResult.FAILED)
+        return N3dsBag.targets(s, items, id, give, ::basePp)
+    }
+
+    fun heldItems(): com.pokedaisy.app.companion.data.PartyTargets {
+        val items = itemsRead
+        val s = bagState()
+        if (items == null || s == null) return com.pokedaisy.app.companion.data.PartyTargets(com.pokedaisy.app.companion.data.ItemUseResult.FAILED)
+        return N3dsBag.held(s, items)
+    }
+
+    fun useItem(id: Int, t: com.pokedaisy.app.companion.data.PartyTarget, move: Int) = bagJob("use $id") { s, items -> N3dsBag.use(s, items, id, t, move, ::basePp) }
+    fun giveItem(id: Int, t: com.pokedaisy.app.companion.data.PartyTarget) = bagJob("give $id") { s, items -> N3dsBag.give(s, items, id, t) }
+    fun takeItem(t: com.pokedaisy.app.companion.data.PartyTarget) = bagJob("take") { s, items -> N3dsBag.take(s, items, t) }
+
+    fun useRepel(id: Int, steps: Int) = bagJob("repel $id") { s, _ ->
+        val repel = s.c.save?.repel ?: -1
+        N3dsBag.useRepel(s, id, steps, (if (repel < 0) null else Link.readMemory(intArrayOf(s.c.bag + repel, 2))) ?: ByteArray(0))
+    }
+
+    private fun bagJob(what: String, plan: (N3dsBag.State, List<com.pokedaisy.app.n3ds.Gen6Items.Item>) -> N3dsBag.Plan): com.pokedaisy.app.companion.data.ItemUseOutcome {
+        fun out(r: com.pokedaisy.app.companion.data.ItemUseResult) = com.pokedaisy.app.companion.data.ItemUseOutcome(r)
+        val items = itemsRead ?: return out(com.pokedaisy.app.companion.data.ItemUseResult.FAILED)
+        return fieldJob(what, { out(notNow()) }, out(com.pokedaisy.app.companion.data.ItemUseResult.FAILED)) { s -> plan(s, items).let { it.outcome to it.writes } }
+    }
+
+    private fun <R> fieldJob(what: String, notNow: () -> R, failed: R, plan: (N3dsBag.State) -> Pair<R, List<N3dsBag.Write>>): R = synchronized(bagLock) {
+        if (!freeField) return notNow()
+        val s = bagState() ?: return failed
+        val (result, writes) = plan(s)
+        if (writes.isEmpty()) return result
+        if (!freeField) return notNow()
+        val checked = writes.filter { !it.counts }
+        val ok = writes.all { Link.writeMemory(it.address, it.bytes) } &&
+            Link.readMemory(checked.flatMap { listOf(it.address, it.bytes.size) }.toIntArray())
+                ?.contentEquals(checked.fold(ByteArray(0)) { a, w -> a + w.bytes }) == true
+        if (!ok) writes.forEach { Link.writeMemory(it.address, it.before) }
+        log("3ds party: $what, $result${if (ok) "" else ", not written"}")
+        return if (ok) result else failed
+    }
+    private val bagLock = Any()
+
+    private fun centerJob(what: String, edit: (N3dsBag.State) -> N3dsParty.Edit<com.pokedaisy.app.companion.data.CenterResult>): com.pokedaisy.app.companion.data.CenterResult = fieldJob(
+        what, { if (battle != null) com.pokedaisy.app.companion.data.CenterResult.IN_BATTLE else com.pokedaisy.app.companion.data.CenterResult.NOT_NOW }, com.pokedaisy.app.companion.data.CenterResult.FAILED,
+    ) { s -> edit(s).let { it.result to it.writes } }
+
+    val partyWorks: Boolean get() = itemsRead != null
+    private val hmMoves: Set<Int> get() = codeRead?.machines?.drop(100)?.toSet().orEmpty()
+    fun isHmMove(move: Int): Boolean = move in hmMoves
+    private fun moveSeen(slot: Int, index: Int): Int = lastView?.party?.getOrNull(slot)?.moves?.getOrNull(index)?.id ?: 0
+
+    fun heal() = centerJob("heal") { N3dsParty.heal(it, ::basePp) }
+    fun forget(slot: Int, personality: Long, index: Int, move: Int) = centerJob("forget") { N3dsParty.forget(it, slot, personality, index, move, hmMoves) }
+    fun relearn(slot: Int, personality: Long, move: Int, over: Int): com.pokedaisy.app.companion.data.CenterResult {
+        val seen = moveSeen(slot, over)
+        return centerJob("relearn") { N3dsParty.relearn(it, slot, personality, move, over, seen, hmMoves, ::basePp) }
+    }
+
+    fun relearnable(mon: com.pokedaisy.app.companion.data.MonView): List<Int>? {
+        val lists = com.pokedaisy.app.n3ds.Gen6Dex.levelUp(rom, layout) ?: return null
+        val form = bagState()?.let { N3dsParty.formOf(it, mon.personality, mon.species) } ?: 0
+        return N3dsParty.relearnable(lists.getOrNull(Gen6Personal.index(personalInfo, mon.species, form)) ?: lists.getOrNull(mon.species) ?: return null,
+            mon.level, mon.moves.map { it.id })
+    }
+
+    fun nickname(slot: Int, personality: Long, name: String, speciesName: String): com.pokedaisy.app.companion.data.CenterResult {
+        val c = Gen6Reader.configFor(titleId) ?: return com.pokedaisy.app.companion.data.CenterResult.FAILED
+        val status = Link.readMemory(intArrayOf(c.myStatus, 0x170))?.takeIf { it.size == 0x170 } ?: return com.pokedaisy.app.companion.data.CenterResult.FAILED
+        val id = java.nio.ByteBuffer.wrap(status).order(ByteOrder.LITTLE_ENDIAN).getInt(0)
+        val trainer = String(status, c.nameAt, 24, Charsets.UTF_16LE).substringBefore('\u0000')
+        if (trainer.isEmpty()) return com.pokedaisy.app.companion.data.CenterResult.FAILED
+        return centerJob("nickname") { N3dsParty.nickname(it, slot, personality, name, speciesName, id, trainer) }
+    }
+
+    fun hatch(slot: Int, personality: Long): com.pokedaisy.app.companion.data.HatchResult = fieldJob("hatch", { com.pokedaisy.app.companion.data.HatchResult.NOT_NOW }, com.pokedaisy.app.companion.data.HatchResult.FAILED) { s ->
+        N3dsParty.hatch(s, slot, personality).let { it.result to it.writes }
+    }
+
+    fun reorderMoves(slot: Int, personality: Long, from: Int, to: Int): com.pokedaisy.app.companion.data.MoveOrderResult = fieldJob(
+        "moves", { if (battle != null) com.pokedaisy.app.companion.data.MoveOrderResult.IN_BATTLE else com.pokedaisy.app.companion.data.MoveOrderResult.NOT_NOW }, com.pokedaisy.app.companion.data.MoveOrderResult.FAILED,
+    ) { s -> N3dsParty.reorderMoves(s, slot, personality, from, to).let { it.result to it.writes } }
+
+    fun swapParty(a: Int, personalityA: Long, b: Int, personalityB: Long): com.pokedaisy.app.companion.data.PartySwapResult = fieldJob(
+        "order", { if (battle != null) com.pokedaisy.app.companion.data.PartySwapResult.IN_BATTLE else com.pokedaisy.app.companion.data.PartySwapResult.NOT_NOW }, com.pokedaisy.app.companion.data.PartySwapResult.FAILED,
+    ) { s -> N3dsParty.swap(s, a, personalityA, b, personalityB).let { it.result to it.writes } }
+
+    private fun machineOf(id: Int): Int = codeRead?.machines?.indices?.firstOrNull { com.pokedaisy.app.n3ds.Gen6Code.machineItem(it) == id } ?: -1
+    fun canTeach(id: Int): Boolean = partyWorks && machineOf(id) >= 0
+
+    private fun canLearn(machine: Int): (Int, Int) -> Boolean = { species, form ->
+        val record = personalInfo?.getOrNull(Gen6Personal.index(personalInfo, species, form))
+        record != null && record.machines.getOrElse(machine / 8) { 0 }.toInt() shr (machine % 8) and 1 != 0
+    }
+
+    fun teachTargets(id: Int): com.pokedaisy.app.companion.data.PartyTargets {
+        if (!freeField) return com.pokedaisy.app.companion.data.PartyTargets(notNow())
+        val n = machineOf(id)
+        val s = bagState()
+        if (n < 0 || s == null) return com.pokedaisy.app.companion.data.PartyTargets(com.pokedaisy.app.companion.data.ItemUseResult.FAILED)
+        return N3dsParty.teachTargets(s, codeRead!!.machines[n], hmMoves, canLearn(n))
+    }
+
+    fun teach(id: Int, t: com.pokedaisy.app.companion.data.PartyTarget, over: Int): com.pokedaisy.app.companion.data.ItemUseOutcome {
+        val n = machineOf(id)
+        if (n < 0) return com.pokedaisy.app.companion.data.ItemUseOutcome(com.pokedaisy.app.companion.data.ItemUseResult.FAILED)
+        val seen = moveSeen(t.slot, over)
+        return fieldJob("machine $id", { com.pokedaisy.app.companion.data.ItemUseOutcome(notNow()) }, com.pokedaisy.app.companion.data.ItemUseOutcome(com.pokedaisy.app.companion.data.ItemUseResult.FAILED)) { s ->
+            N3dsParty.useMachine(s, id, codeRead!!.machines[n], t, over, seen, hmMoves, canLearn(n), ::basePp).let { com.pokedaisy.app.companion.data.ItemUseOutcome(it.result) to it.writes }
         }
     }
 
@@ -459,6 +728,7 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
         var boxLanguage = -2
         var boxesView: com.pokedaisy.app.companion.data.BoxesView? = null
         val zones = Gen6Zones.load(rom, layout)
+        readItems()
         if (this.config == null) log("no companion for this game (title ${java.lang.Long.toHexString(titleId)})")
         while (!Link.quit) {
             if (this.config != null) findGame()
@@ -595,6 +865,79 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
     }
 }
 
+// ---- the companion's actions on the game: the activity's ItemUse for a 3DS game (its n3ds branches) -----------------
+
+/** The render loop's thread, where every [done] runs (the app's UI thread). */
+object Main {
+    val queue = ConcurrentLinkedQueue<() -> Unit>()
+    fun post(f: () -> Unit) { queue += f }
+}
+
+class ThorItemUse(private val session: Session, private val prefs: com.pokedaisy.app.Prefs) : com.pokedaisy.app.companion.ItemUse {
+    private fun bag() = session.takeIf { it.bagWorks }
+    private fun repel(itemId: Int) = bag()?.repelKnown == true && com.pokedaisy.app.companion.data.GEN4_REPEL_KINDS.any { it.first == itemId }
+    private fun use(itemId: Int) = bag()?.canUse(itemId) == true
+    private fun tm(itemId: Int) = bag()?.canTeach(itemId) == true
+    private fun give(itemId: Int) = bag()?.canHold(itemId) == true
+    private fun <T> job(failed: T, done: (T) -> Unit, job: (Session) -> T) {
+        val s = bag() ?: return done(failed)
+        Thread({
+            val out = runCatching { job(s) }.getOrElse { Link.log("3DS bag failed: $it"); failed }
+            Main.post { done(out) }
+        }, "n3ds-bag").apply { isDaemon = true }.start()
+    }
+    private val noTargets = com.pokedaisy.app.companion.data.PartyTargets(com.pokedaisy.app.companion.data.ItemUseResult.FAILED)
+    private val failed = com.pokedaisy.app.companion.data.ItemUseOutcome(com.pokedaisy.app.companion.data.ItemUseResult.FAILED)
+
+    override fun canUse(itemId: Int) = repel(itemId) || use(itemId) || tm(itemId)
+    override fun canGive(itemId: Int) = give(itemId)
+    override fun marked(itemId: Int) = repel(itemId) || use(itemId) || tm(itemId) || give(itemId)
+    override fun picksMon(itemId: Int) = use(itemId) || tm(itemId)
+    override fun picksMove(itemId: Int) = bag()?.picksMove(itemId) == true || tm(itemId)
+    override fun canHatch() = prefs.quickHatch && bag() != null
+    override fun hatch(slot: Int, personality: Long, done: (com.pokedaisy.app.companion.data.HatchResult) -> Unit) =
+        job(com.pokedaisy.app.companion.data.HatchResult.FAILED, done) { it.hatch(slot, personality) }
+    override fun use(itemId: Int, done: (com.pokedaisy.app.companion.data.ItemUseOutcome) -> Unit) {
+        if (repel(itemId)) return job(failed, done) { s -> s.useRepel(itemId, com.pokedaisy.app.companion.data.GEN4_REPEL_KINDS.first { it.first == itemId }.second) }
+        done(failed)
+    }
+    override fun targets(itemId: Int, give: Boolean, done: (com.pokedaisy.app.companion.data.PartyTargets) -> Unit) =
+        job(noTargets, done) { if (!give && it.canTeach(itemId)) it.teachTargets(itemId) else it.itemTargets(itemId, give) }
+    override fun useOn(itemId: Int, target: com.pokedaisy.app.companion.data.PartyTarget, moveIndex: Int, done: (com.pokedaisy.app.companion.data.ItemUseOutcome) -> Unit) =
+        job(failed, done) { if (it.canTeach(itemId)) it.teach(itemId, target, moveIndex) else it.useItem(itemId, target, moveIndex) }
+    override fun give(itemId: Int, target: com.pokedaisy.app.companion.data.PartyTarget, done: (com.pokedaisy.app.companion.data.ItemUseOutcome) -> Unit) =
+        job(failed, done) { it.giveItem(itemId, target) }
+    override fun canTake() = bag() != null
+    override fun heldItems(done: (com.pokedaisy.app.companion.data.PartyTargets) -> Unit) = job(noTargets, done) { it.heldItems() }
+    override fun take(target: com.pokedaisy.app.companion.data.PartyTarget, done: (com.pokedaisy.app.companion.data.ItemUseOutcome) -> Unit) =
+        job(failed, done) { it.takeItem(target) }
+    override fun relearnable(mon: com.pokedaisy.app.companion.data.MonView): List<Int>? = bag()?.relearnable(mon)
+    override val nicknameMax get() = N3dsParty.NAME_MAX
+    override fun relearnsHere() = true
+    override fun nicknamesHere() = true
+    override fun centerNicknameTo(slot: Int, personality: Long, name: String, speciesName: String, done: (com.pokedaisy.app.companion.data.CenterResult) -> Unit) =
+        job(com.pokedaisy.app.companion.data.CenterResult.FAILED, done) { it.nickname(slot, personality, name, speciesName) }
+    override fun forgettable(moveId: Int) = !session.isHmMove(moveId)
+    override fun centerRelearnMove(slot: Int, personality: Long, move: Int, forgetIndex: Int, done: (com.pokedaisy.app.companion.data.CenterResult) -> Unit) =
+        job(com.pokedaisy.app.companion.data.CenterResult.FAILED, done) { it.relearn(slot, personality, move, forgetIndex) }
+    override fun canReorderMoves() = bag() != null && !session.snapshot.inBattle
+    override fun reorderMoves(slot: Int, personality: Long, from: Int, to: Int, done: (com.pokedaisy.app.companion.data.MoveOrderResult) -> Unit) =
+        job(com.pokedaisy.app.companion.data.MoveOrderResult.FAILED, done) { it.reorderMoves(slot, personality, from, to) }
+    override fun canReorderParty() = bag() != null
+    override fun reorderParty(a: Int, b: Int, done: (com.pokedaisy.app.companion.data.PartySwapResult) -> Unit) {
+        val now = session.snapshot.party
+        val x = now.getOrNull(a)?.personality
+        val y = now.getOrNull(b)?.personality
+        if (x == null || y == null) return done(com.pokedaisy.app.companion.data.PartySwapResult.FAILED)
+        job(com.pokedaisy.app.companion.data.PartySwapResult.FAILED, done) { it.swapParty(a, x, b, y) }
+    }
+    override fun center() = if (bag() != null) com.pokedaisy.app.companion.CenterSupport(heal = true, nickname = true, forget = true, relearn = true) else null
+    override fun centerHeal(done: (com.pokedaisy.app.companion.data.CenterResult) -> Unit) =
+        job(com.pokedaisy.app.companion.data.CenterResult.FAILED, done) { it.heal() }
+    override fun centerForget(slot: Int, personality: Long, moveIndex: Int, move: Int, done: (com.pokedaisy.app.companion.data.CenterResult) -> Unit) =
+        job(com.pokedaisy.app.companion.data.CenterResult.FAILED, done) { it.forget(slot, personality, moveIndex, move) }
+}
+
 // ---- the companion's settings, kept like the app's (its Prefs over a file of our own) ----------------------------------
 
 class FileStore(private val file: File) : com.pokedaisy.app.companion.PreferenceStore {
@@ -639,7 +982,7 @@ class FileStore(private val file: File) : com.pokedaisy.app.companion.Preference
     }
 }
 
-class ThorSettings(prefs: com.pokedaisy.app.Prefs, private val rom: File) :
+class ThorSettings(private val prefs: com.pokedaisy.app.Prefs, private val rom: File, private val session: Session) :
     com.pokedaisy.app.companion.CompanionSettings,
     com.pokedaisy.app.companion.StoredCompanionSettings by com.pokedaisy.app.companion.PrefsCompanionSettings(prefs) {
     override val gameName get() = rom.nameWithoutExtension
@@ -650,6 +993,12 @@ class ThorSettings(prefs: com.pokedaisy.app.Prefs, private val rom: File) :
     override fun setHotkeyBinding(action: com.pokedaisy.app.Hotkeys.Action, keyNames: List<String>?, takeFrom: List<com.pokedaisy.app.Hotkeys.Action>) {}
     override fun restartGame() {}
     override fun closeGame() {}
+    // The activity's for a 3DS game.
+    override val wildEncountersSupported get() = session.wildSupported
+    override val quickHatchSupported get() = true
+    override val repelRefill get() = prefs.repelRefill
+    override fun setRepelRefill(on: Boolean) { prefs.repelRefill = on }
+    override val repelRefillSupported get() = session.repelKnown
 }
 
 // ---- the bottom screen --------------------------------------------------------------------------------------------------
@@ -711,8 +1060,13 @@ fun main(args: Array<String>) {
     Link.start()
     val appFiles = android.content.Context().filesDir
     val prefs = com.pokedaisy.app.Prefs(FileStore(File(System.getProperty("scratch"), "companion-prefs.json")))
-    val settings = ThorSettings(prefs, rom)
-    val session = Session(rom, titleId, appFiles).also { it.start() }
+    val session = Session(rom, titleId, appFiles)
+    session.wantsWild = { prefs.wildEncounters > 0 }
+    session.wantsRefill = { prefs.repelRefill }
+    Link.onX = { session.xPressedAt = System.currentTimeMillis() }
+    session.start()
+    val settings = ThorSettings(prefs, rom, session)
+    val itemUse = ThorItemUse(session, prefs)
     val frames = Frames(args[2], w, h)
     // The Thor's bottom screen as the app draws it there: 1240 x 1080 at 2.625.
     val density = Density(2.625f * w / 1240f)
@@ -724,7 +1078,7 @@ fun main(args: Array<String>) {
             showCompanion = showCompanion,
             onSwitch = { on -> showCompanion = on; prefs.dsBottomCompanion = on },
             companion = {
-                com.pokedaisy.app.companion.ui.CompanionScreen(session.snapshot, null, settings, null, back = back)
+                com.pokedaisy.app.companion.ui.CompanionScreen(session.snapshot, null, settings, null, back = back, itemUse = itemUse)
             },
             screen = { m -> Box(m.fillMaxSize().background(Color.Black).onGloballyPositioned { gameRect = it.boundsInRoot() }) },
         )
@@ -735,6 +1089,7 @@ fun main(args: Array<String>) {
     val start = System.nanoTime()
     while (!Link.quit) {
         var input = false
+        while (true) { val f = Main.queue.poll() ?: break; runCatching(f); input = true }
         while (true) {
             val (action, x, y) = Link.pointers.poll() ?: break
             val type = when (action) { 0 -> PointerEventType.Press; 1 -> PointerEventType.Move; else -> PointerEventType.Release }
