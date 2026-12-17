@@ -433,7 +433,7 @@ index c74d93c..78b6bc7 100644
    if(!stageReady){
      choose_layout();
 diff --git a/linux/main.c b/linux/main.c
-index a2f51f2..643852b 100644
+index a2f51f2..c192516 100644
 --- a/linux/main.c
 +++ b/linux/main.c
 @@ -49,7 +49,10 @@
@@ -983,13 +983,14 @@ index a2f51f2..643852b 100644
      coreAspect = coreIsDolphin ? gc_aspect_value() : av.geometry.aspect_ratio;
      if (av.timing.sample_rate > 0)
        srcRate = av.timing.sample_rate; // the audio resampler follows the core's new rate
-@@ -3266,6 +3614,108 @@ static bool environment(unsigned cmd, void *data) {
+@@ -3266,6 +3614,112 @@ static bool environment(unsigned cmd, void *data) {
  }
  
  /* ---- video ---- */
 +static SDL_Texture *topTex, *botTex; // the DS top screen (main renderer), what the touch display shows (renderer2)
 +static enum retro_pixel_format topFmt, botFmt;
 +static int botW, botH;     // the part of botTex in use
++static int topW = 256, topH = 192; // the top screen's size in topTex: 256 x 192 times the DS core's DS RESOLUTION
 +static bool topValid; // botStage (above): the touch screen is shown (touches reach the game), else a menu
 +static SDL_Texture *dual_texture(SDL_Renderer *r, SDL_Texture *t, enum retro_pixel_format *made, int w, int h) {
 +  int tw = 0, th = 0;
@@ -1047,13 +1048,16 @@ index a2f51f2..643852b 100644
 +  const unsigned char *px = data;
 +  if (!bottom_ok())
 +    return;
-+  if (w == 512 && h == 384) {
-+    topTex = dual_texture(renderer, topTex, &topFmt, 256, 192);
-+    SDL_Rect r = {0, 0, 256, 192};
++  // The stacked stage: 512 x 384, or that times DS RESOLUTION's scale (melonDS draws its 3D at 2x-4x).
++  const unsigned k = w / 512;
++  if (k >= 1 && k <= 4 && w == 512 * k && h == 384 * k) {
++    topTex = dual_texture(renderer, topTex, &topFmt, 256 * (int)k, 192 * (int)k);
++    topW = 256 * (int)k, topH = 192 * (int)k;
++    SDL_Rect r = {0, 0, topW, topH};
 +    if (topTex)
-+      SDL_UpdateTexture(topTex, &r, px + 128 * bpp, (int)pitch);
++      SDL_UpdateTexture(topTex, &r, px + 128 * k * bpp, (int)pitch);
 +    topValid = true;
-+    bottom_put(px + 192 * pitch + 128 * bpp, 256, 192, pitch, true);
++    bottom_put(px + 192 * k * pitch + 128 * k * bpp, topW, topH, pitch, true);
 +  } else
 +    bottom_put(data, (int)w, (int)h, pitch, false);
 +}
@@ -1092,7 +1096,7 @@ index a2f51f2..643852b 100644
  static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch) {
    panelActive = panelPending;
    panelPending = false;
-@@ -3300,6 +3750,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+@@ -3300,6 +3754,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
  #endif
        frameW = (int)w;
        frameH = (int)h;
@@ -1103,7 +1107,7 @@ index a2f51f2..643852b 100644
        return;
      }
    }
-@@ -3328,6 +3782,18 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+@@ -3328,6 +3786,18 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
      fprintf(stderr, "Frame: %ux%u\n", w, h);
    frameW = (int)w;
    frameH = (int)h;
@@ -1122,7 +1126,7 @@ index a2f51f2..643852b 100644
  }
  #ifdef POCKET_PC_GAMES
  static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch) { video_refresh(data, w, h, pitch); }
-@@ -3339,6 +3805,10 @@ static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch)
+@@ -3339,6 +3809,10 @@ static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch)
  /* The width the core's picture should take at the frame's height. Dolphin's widescreen hack renders 16:9 into its 4:3
   * framebuffer and reports that aspect, so the picture is stretched to it rather than shown in bars. */
  static double frame_pic_width(void) {
@@ -1133,21 +1137,21 @@ index a2f51f2..643852b 100644
    if (hwOn && coreAspect > 0.1)
      return frameH * coreAspect;
    return frameW;
-@@ -3822,7 +4292,12 @@ static void present_game(const struct pd_menu *menu) {
+@@ -3822,7 +4296,12 @@ static void present_game(const struct pd_menu *menu) {
        }
      }
    }
 -  if (screens_on())
 +  if (dualDs) {
 +    if (topTex && topValid) {
-+      SDL_Rect src = {0, 0, 256, 192}, dst = fit_rect(ow, oh, 256, 192);
++      SDL_Rect src = {0, 0, topW, topH}, dst = fit_rect(ow, oh, 256, 192);
 +      SDL_RenderCopy(renderer, topTex, &src, &dst);
 +    }
 +  } else if (screens_on())
      draw_screens();
    else if (!filteredFrame && frameTexture && frameW > 0) {
      SDL_Rect src = {0, 0, frameW, frameH};
-@@ -3996,6 +4471,8 @@ static void present_game(const struct pd_menu *menu) {
+@@ -3996,6 +4475,8 @@ static void present_game(const struct pd_menu *menu) {
      overlay_draw(false);
    uint64_t t = SDL_GetPerformanceCounter();
    SDL_RenderPresent(renderer);
@@ -1156,7 +1160,7 @@ index a2f51f2..643852b 100644
    presentMs += (double)(SDL_GetPerformanceCounter() - t) * 1000.0 / SDL_GetPerformanceFrequency();
  }
  static bool capture(const char *path) {
-@@ -4146,7 +4623,24 @@ static unsigned gameKeys; // this frame's joypad, in RETRO_DEVICE_ID_JOYPAD bits
+@@ -4146,7 +4627,24 @@ static unsigned gameKeys; // this frame's joypad, in RETRO_DEVICE_ID_JOYPAD bits
  static void input_poll(void) {}
  /* The sticks, for the cores that want analog (Dolphin's GameCube pad): the controller's own, or the D-pad's direction
   * when only a keyboard is there, so the arrows walk too. */
@@ -1181,7 +1185,7 @@ index a2f51f2..643852b 100644
    bool left = index == RETRO_DEVICE_INDEX_ANALOG_LEFT;
    bool right = index == RETRO_DEVICE_INDEX_ANALOG_RIGHT;
    if ((!left && !right) || (id != RETRO_DEVICE_ID_ANALOG_X && id != RETRO_DEVICE_ID_ANALOG_Y))
-@@ -4404,7 +4898,8 @@ static void pacing_vsync(bool on) {
+@@ -4404,7 +4902,8 @@ static void pacing_vsync(bool on) {
  }
  static void pacing_start(double gameHz) {
    SDL_DisplayMode mode = {0};
@@ -1191,7 +1195,7 @@ index a2f51f2..643852b 100644
    pacing_vsync(true); // as created, so the check below reads what the renderer can do
    SDL_RendererInfo info;
    vsyncPaced = !getenv("POCKET_NO_VSYNC") && screenHz >= 58 && screenHz <= 62 &&
-@@ -4545,6 +5040,8 @@ static bool state_file(const char *ss, bool save) {
+@@ -4545,6 +5044,8 @@ static bool state_file(const char *ss, bool save) {
              (double)(SDL_GetPerformanceCounter() - t0) / f, (double)(t1 - t0) / f, ok ? "" : ", failed");
    }
    if (ok) {
@@ -1200,7 +1204,7 @@ index a2f51f2..643852b 100644
      rewind_clear(); // its differences lead back from another history
  #ifdef PD_RETROACHIEVEMENTS
      pd_ra_load_progress(ss);
-@@ -4803,6 +5300,9 @@ static const char *core_for(const char *path) {
+@@ -4803,6 +5304,9 @@ static const char *core_for(const char *path) {
        return DS_CORE_MELON;
      return "pokedaisy_ds_libretro" PD_CORE_EXT;
    }
@@ -1210,7 +1214,7 @@ index a2f51f2..643852b 100644
  #ifdef POCKET_PC_GAMES
    // A PC fan game (Pokemon Essentials on RPG Maker XP): its Game.ini / mkxp.json, or the game folder zipped as .mkxpz.
    const char *base = strrchr(path, '/');
-@@ -4873,8 +5373,26 @@ static bool pokemon_rom(const char *path, const char *name) {
+@@ -4873,8 +5377,26 @@ static bool pokemon_rom(const char *path, const char *name) {
          return true;
      return false;
    }
@@ -1239,7 +1243,7 @@ index a2f51f2..643852b 100644
    if (!strcasecmp(ext, ".iso") || !strcasecmp(ext, ".gcm")) {
      // A GameCube disc: the DVD magic, then XD's / Colosseum's game code at the header's start. The compressed forms
      // (.ciso, .rvz, .gcz, ...) hold no readable header here: they are listed when their name says Pokemon.
-@@ -5060,7 +5578,36 @@ static bool shot_tick(int frame) {
+@@ -5060,7 +5582,36 @@ static bool shot_tick(int frame) {
        return true;
    return false;
  }
@@ -1276,7 +1280,7 @@ index a2f51f2..643852b 100644
    audioRealtime = false; // a new core says it again
    wideOffRom = path && strstr(path, "hns-legends") != NULL;
    const char *romPath = path;
-@@ -5167,6 +5714,17 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -5167,6 +5718,17 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
  #endif
    if (coreIsN3ds)
      fprintf(stderr, "3DS: %s\n", n3dsVulkan ? "Vulkan" : "software drawing");
@@ -1294,7 +1298,7 @@ index a2f51f2..643852b 100644
    gc_detect_game(path);
    gcActiveAspect = hostSet.gcAspect;
    struct retro_system_info system = {0};
-@@ -5230,6 +5788,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -5230,6 +5792,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      }
      pd_save_path(savesDir, path, sav, sizeof sav);
      snprintf(backups, sizeof backups, "%s/pokedaisy-backups", savesDir);
@@ -1317,7 +1321,7 @@ index a2f51f2..643852b 100644
    }
    char ownSave[PATH_MAX * 2], shared[PATH_MAX * 2];
    int share = saveFile || exists(sav) ? 0 : shared_save_path(romPath, name, shared, sizeof shared);
-@@ -5302,14 +5876,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -5302,14 +5880,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      return;
    }
  #endif
@@ -1334,7 +1338,7 @@ index a2f51f2..643852b 100644
      free(rom);
      dlclose(core.dl);
      appError = 1;
-@@ -5327,7 +5901,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -5327,7 +5905,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    // A newer save from another device comes down first (backed up before), or the player picks between two.
    cloudOverList = fromList;
    static const struct cloud_host_ui cloudUi = {cloud_step, cloud_ask};
@@ -1343,7 +1347,7 @@ index a2f51f2..643852b 100644
      free(rom);
      dlclose(core.dl);
      held = pressed = 0;
-@@ -5388,7 +5962,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -5388,7 +5966,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      hwgl_stop();
  #endif
      dlclose(core.dl);
@@ -1352,7 +1356,7 @@ index a2f51f2..643852b 100644
      coreIsN3ds = false;
      free(rom);
      appError = 1;
-@@ -5418,12 +5992,34 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -5418,12 +5996,34 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
  #endif
  #if PD_HW_RENDER
    if (hwOn && hwRender.context_reset) {
@@ -1387,7 +1391,7 @@ index a2f51f2..643852b 100644
  #ifdef POCKET_PC_GAMES
    if (hwgl_active()) {
      if (!hwgl_start(av.geometry.max_width, av.geometry.max_height)) {
-@@ -5508,9 +6104,9 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -5508,9 +6108,9 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    rewindTick = 0;
    // A PC game's state is 512 MB and a 3DS game's tens of MB: a step back every few frames can't be kept.
  #ifdef POCKET_PC_GAMES
@@ -1399,7 +1403,7 @@ index a2f51f2..643852b 100644
  #endif
    bool menuOpen = false, leave = false;
    struct pd_menu menu = {0}, hkMenu = {0};
-@@ -5726,6 +6322,40 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -5726,6 +6326,40 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      } else
        pulseLeft = 0;
      hotkeyMask |= latched | menuConsumed;
@@ -1440,7 +1444,7 @@ index a2f51f2..643852b 100644
      if (stateAsked)
        hkFired |= 1u << (stateAsked == 1 ? HK_SAVE : HK_LOAD);
      stateAsked = 0;
-@@ -5733,7 +6363,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -5733,7 +6367,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
        notice(state_save(ss));
      if (hkFired & (1u << HK_LOAD))
        notice(state_load(ss));
@@ -1456,7 +1460,7 @@ index a2f51f2..643852b 100644
        notice("REWIND is off: turn it on in the menu");
      // The host menu's mouse: a click picks the row under it, the wheel moves the cursor. A press and release may come
      // in one frame (a tap): the menu's touch state keeps the row between them.
-@@ -6304,6 +6941,8 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6304,6 +6945,8 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
  #endif
        gameKeys = joypad((held & ~hotkeyMask & ~((1u << MENU) | (1u << FFKEY) | (1u << RWKEY))) | modifierPulse) |
                   (web_running() ? web_game_buttons() : 0);
@@ -1465,7 +1469,7 @@ index a2f51f2..643852b 100644
      // The core's memory only exists once its emulation thread has started, so switch XD's code on at the first frame
      // that can take it (the local game INI holds it; retro_cheat_set finds it by its lines). Once a game: gcCheatApplied
      // starts false in each run_game (a static kept it set, and the next XD opened without its code).
-@@ -6320,7 +6959,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6320,7 +6963,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      if (rewinding) {
        muted = true;
        if (rewind_pop())
@@ -1474,7 +1478,7 @@ index a2f51f2..643852b 100644
        else
          rewinding = false;
  #ifdef PD_RETROACHIEVEMENTS
-@@ -6339,7 +6978,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6339,7 +6982,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
        }
  #endif
        for (int i = 0; i < runs && running; i++) {
@@ -1483,7 +1487,7 @@ index a2f51f2..643852b 100644
  #ifdef PD_RETROACHIEVEMENTS
          pd_ra_frame(raCheats); // idle while a cheat is loaded: no unlocks with one in
  #endif
-@@ -6487,6 +7126,11 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6487,6 +7130,11 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    pd_ra_game_stop();
  #endif
    web_clear_frame(); // no companion of this game's stays on the page after it closes
@@ -1495,7 +1499,7 @@ index a2f51f2..643852b 100644
    core.unload_game();
    hw_close();
  #ifdef POCKET_VULKAN
-@@ -6500,7 +7144,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6500,7 +7148,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    // pair file's saves itself as it closes): resume_matches_save.
    if (resumeSaved)
      resume_stamp_write(resumeState, sav, pairFile ? path : NULL);
@@ -1504,7 +1508,7 @@ index a2f51f2..643852b 100644
    coreIsN3ds = false;
    coreIsDs = false;
    free(rom);
-@@ -7291,6 +7935,7 @@ static void library_present(struct pd_menu *page) {
+@@ -7291,6 +7939,7 @@ static void library_present(struct pd_menu *page) {
    SDL_RenderClear(renderer);
    pd_canvas_init(&overlay, w, h, overlayPx);
    library_draw(&overlay);
@@ -1512,7 +1516,7 @@ index a2f51f2..643852b 100644
    if (page) {
      // The list dimmed behind it, as the game list's own windows dim it.
      pd_unclip(&overlay); // the list's own drawing may have left a clip: the dim covers the whole picture
-@@ -7441,7 +8086,341 @@ static void exe_dir(const char *argv0) {
+@@ -7441,7 +8090,341 @@ static void exe_dir(const char *argv0) {
  #endif
    snprintf(exeDir, sizeof exeDir, "%s", p);
  }
@@ -1854,7 +1858,7 @@ index a2f51f2..643852b 100644
  #ifdef PD_UWP
    /* A packaged app has no console and can write nothing beside its exe: DATA (roms, saves, states, host.ini) lives in
     * the app's local folder, and stderr, where the host says what it is doing, goes to a file there. The cores stay in
-@@ -7606,10 +8585,39 @@ int main(int argc, char **argv) {
+@@ -7606,10 +8589,39 @@ int main(int argc, char **argv) {
                    !strcmp(driver, "cocoa"));
    pd_pick_init(windowedHost);
    bool fullscreen = hostSet.fullscreen || getenv("POCKET_FULLSCREEN") != NULL || gamescope;
@@ -1895,7 +1899,7 @@ index a2f51f2..643852b 100644
      fullscreen = false;
    // POCKET_WINDOW=WxH: a window the size of a device's panel, for trying a layout on a desktop.
    int winW = W, winH = H;
-@@ -7624,7 +8632,9 @@ int main(int argc, char **argv) {
+@@ -7624,7 +8636,9 @@ int main(int argc, char **argv) {
      window_first_place(winW, winH, &winX, &winY);
    // On a desktop the fullscreen setting is the desktop's own mode (F11 switches it back and forth); a handheld's
    // framebuffer and gamescope keep the display mode they always had.
@@ -1906,7 +1910,7 @@ index a2f51f2..643852b 100644
    window = SDL_CreateWindow(PD_HOST_NAME, winX, winY, fullscreen ? display.w : winW, fullscreen ? display.h : winH,
                              (fullscreen ? (windowedHost ? fullFlag | SDL_WINDOW_RESIZABLE : fullFlag) : SDL_WINDOW_RESIZABLE)
  #ifdef __APPLE__
-@@ -7651,6 +8661,30 @@ int main(int argc, char **argv) {
+@@ -7651,6 +8665,30 @@ int main(int argc, char **argv) {
    SDL_RendererInfo rendererInfo;
    if (!SDL_GetRendererInfo(renderer, &rendererInfo))
      fprintf(stderr, "Video backend: %s\n", rendererInfo.name);
@@ -1937,7 +1941,7 @@ index a2f51f2..643852b 100644
  #ifdef _WIN32
    // The mouse taps the library and the app's own overlays: its cursor stays on screen.
    SDL_ShowCursor(SDL_ENABLE);
-@@ -7676,6 +8710,21 @@ int main(int argc, char **argv) {
+@@ -7676,6 +8714,21 @@ int main(int argc, char **argv) {
      if (SDL_IsGameController(i))
        controller_added(i);
    SDL_Joystick *js = !controller && rawTrimui && SDL_NumJoysticks() ? SDL_JoystickOpen(0) : NULL;
@@ -1959,7 +1963,7 @@ index a2f51f2..643852b 100644
  #ifdef POCKET_CLOUD
    cloud_host_init(root, savesDir, POCKET_VERSION, cloud_backup);
  #endif
-@@ -8053,6 +9102,7 @@ int main(int argc, char **argv) {
+@@ -8053,6 +9106,7 @@ int main(int argc, char **argv) {
      SDL_DestroyTexture(overlayTexture);
    if (lcdTexture)
      SDL_DestroyTexture(lcdTexture);
@@ -2751,3 +2755,115 @@ index 0000000..e5c4edd
 +bool n3ds_host_touch(int x, int y, bool down, long *u, long *v);
 +
 +#endif
+diff --git a/windows/ds-core/pd_ds_core.cpp b/windows/ds-core/pd_ds_core.cpp
+index 53165af..3b2c66a 100644
+--- a/windows/ds-core/pd_ds_core.cpp
++++ b/windows/ds-core/pd_ds_core.cpp
+@@ -109,6 +109,12 @@ bool wideEnabled = false;
+ bool haveFrame = false;
+ bool hudHost = false;   // the frontend draws the field HUD itself (PD_ENV_SET_HUD), at the window's pixels
+ bool companionHost = false;   // the frontend shows the companion as a window over the game (PD_ENV_SET_COMPANION)
++// pokedaisy_ds_dual (the Thor build's): a frontend with two displays shows the top screen on one and the touch screen on
++// the other, as with the DSperate core. The stage is always STACKED then (top 128,0 and touch 128,192 of 512 x 384, times
++// DS RESOLUTION's scale): the frontend splits it. The companion and the quick menu come at their own size, for the
++// touch display; the HUD is drawn into the top screen.
++bool dualScreens = false;
++int dualPanelW = 0, dualPanelH = 0; // the touch display (pokedaisy_bottom_panel)
+ bool webOn = false;     // the host's web companion is on: it takes a companion panel every frame (PD_ENV_WEB_COMPANION)
+ // The page's press while the PC companion has the picture: update_touch feeds it through the same overlay path as the
+ // PC's mouse, so a drag stays down from one frame to the next (a separate call here was released by the mouse path).
+@@ -153,6 +159,17 @@ bool option(const char* key, std::string& value)
+     return true;
+ }
+ 
++bool read_dual()
++{
++    std::string v;
++    dualScreens = option("pokedaisy_ds_dual", v) && v == "enabled";
++    if (dualScreens && option("pokedaisy_bottom_panel", v)) {
++        int w = 0, h = 0;
++        if (std::sscanf(v.c_str(), "%dx%d", &w, &h) == 2 && w > 0 && h > 0) dualPanelW = w, dualPanelH = h;
++    }
++    return dualScreens;
++}
++
+ // The save file the host keeps for a ROM: saves/<the ROM's own file name>.sav (extension kept), or, when only that
+ // one is there, saves/<the name without its extension>.sav (another emulator's), so the one the host loads into the
+ // save memory is the one the engine reads and writes.
+@@ -352,6 +369,17 @@ void compose_layout()
+     // frontend scales the whole canvas down to the window). An arrangement's canvas grows with it too, as far as the
+     // window has pixels for: its top screen is drawn at the size it is shown (compose).
+     const int gpu = std::max(1, pk_ndsm_scale());
++    if (read_dual()) {
++        const int k = std::clamp(gpu, 1, 4);
++        update_held(false);
++        pipInset = {};
++        arrangement = DsArrangement {{128 * k, 0, 256 * k, 192 * k}, {128 * k, 192 * k, 256 * k, 192 * k}};
++        layout.mode = Layout::Arrange;
++        layout.w = 512 * k;
++        layout.h = 384 * k;
++        overlay_hud_box(arrangement.top.x, arrangement.top.y, arrangement.top.w, arrangement.top.h);
++        return;
++    }
+     // A pinned arrangement (the player chose this DS LAYOUT), fitted to this frame's canvas. The HUD's box is the top
+     // screen's, so the host keeps the HUD over it and off the rest of the picture.
+     auto arrange = [&](DsArrangement a, int window = 0) {
+@@ -1226,6 +1254,15 @@ void overlay_window_size(int& w, int& h)
+ {
+     w = panelW;
+     h = panelH;
++    if (dualScreens && dualPanelW > 0) { // two displays: the companion is laid out for the touch display it shows on
++        w = dualPanelW;
++        h = dualPanelH;
++    }
++}
++
++bool overlay_dual_screens()
++{
++    return dualScreens;
+ }
+ 
+ bool overlay_state_exists()
+@@ -1581,12 +1618,12 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+     // Only a host that says it draws them (PD_ENV_PROBE): a frontend answering every private command true kept nothing.
+     pd_hud probe {};
+     probe.active = PD_ENV_PROBE;
+-    hudHost = env_cb && env_cb(PD_ENV_SET_HUD, &probe) && probe.active == 1;
++    hudHost = !read_dual() && env_cb && env_cb(PD_ENV_SET_HUD, &probe) && probe.active == 1;
+     overlay_ff_steady_host(steadyMusic.connect(env_cb));
+     overlay_hud_host(hudHost, env_cb);
+     pd_companion ask {};
+     ask.active = PD_ENV_PROBE;
+-    companionHost = env_cb && env_cb(PD_ENV_SET_COMPANION, &ask) && ask.active == 1;
++    companionHost = !dualScreens && env_cb && env_cb(PD_ENV_SET_COMPANION, &ask) && ask.active == 1;
+     quickFf = false;
+     if (env_cb) env_cb(PD_ENV_SET_FAST_FORWARD, &quickFf);
+     compose_layout();
+diff --git a/windows/ds-core/pd_ds_overlay.cpp b/windows/ds-core/pd_ds_overlay.cpp
+index 20ba6f0..6996aed 100644
+--- a/windows/ds-core/pd_ds_overlay.cpp
++++ b/windows/ds-core/pd_ds_overlay.cpp
+@@ -2241,6 +2241,10 @@ bool overlay_compose(std::vector<uint32_t>& frame, int& w, int& h)
+         // window (an exact whole scale on a 1280x720 or 1920x1080 one), with no game around it to shrink it.
+         outW = canvasW;
+         outH = canvasH;
++    } else if (overlay_dual_screens()) {
++        // Two displays: the quick menu over the game's touch display at the companion's own size, not split like the game.
++        outW = 341;
++        outH = 256;
+     } else {
+         const int baseH = companionShown ? 256 : 384;
+         const int baseW = windowShaped ? std::max(companionShown ? 341 : 512, (int) llround((double) baseH * gameW / gameH))
+diff --git a/windows/ds-core/pd_ds_overlay.h b/windows/ds-core/pd_ds_overlay.h
+index 4c5c6c1..fc8a2fc 100644
+--- a/windows/ds-core/pd_ds_overlay.h
++++ b/windows/ds-core/pd_ds_overlay.h
+@@ -74,6 +74,8 @@ bool overlay_auto_zoom();
+ // The frontend's window (pokedaisy_window, else its PANEL preset): the companion's canvas is laid out from it, the largest
+ // whole scale of 320x240 that fits, so its text keeps the window's size across resolutions.
+ void overlay_window_size(int& w, int& h);
++// pokedaisy_ds_dual (two displays): the quick menu comes at its own 341 x 256, for the touch display.
++bool overlay_dual_screens();
+ // Where this frame puts the game's top screen in the picture: the HUD (when the settings have it on) is drawn there, at
+ // the screen's own 256x192, over the field and under any overlay. Called once a frame, before overlay_compose.
+ void overlay_view(int topX, int topY, bool topShown);
