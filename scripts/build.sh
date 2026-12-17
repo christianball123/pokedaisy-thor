@@ -43,6 +43,18 @@ build pokedaisy_gba_libretro
 build pokedaisy_ds_libretro
 build pokedaisy-linux
 
+# --- melonDS: the second DS core (the host's DS CORE row, MELONDS: the Thor's default), every DS feature -------------
+# The aarch64 packages' own (scripts/ci/linux_aarch64.sh): linux/ds-core, named pokedaisy_ds_melonds_libretro.so.
+echo "== pokedaisy_ds_melonds_libretro (melonDS)"
+if cmake -S "$SRC/linux/ds-core" -B "$WORK/ds-melon" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+     "-DCMAKE_MODULE_LINKER_FLAGS=-static-libstdc++ -static-libgcc" >/dev/null &&
+   cmake --build "$WORK/ds-melon" --target pokedaisy_ds_libretro -j"$JOBS"; then
+  MELON_SO="$WORK/ds-melon/pokedaisy_ds_libretro.so"
+else
+  echo "!! melonDS didn't build: DS games stay on DSperate" >&2
+  MELON_SO=""
+fi
+
 # --- 3DS games: Azahar's libretro core, built from PokeDaisy's own Azahar (third_party/azahar + its patch) -----------
 # Its console-key blob is forced off (PokeDaisy never ships keys): decrypted carts only. OpenGL, like the app's Dolphin.
 AZ="$SRC/third_party/azahar"
@@ -75,6 +87,7 @@ APP="$WORK/AppDir"; rm -rf "$APP"
 mkdir -p "$APP/usr/lib/pokedaisy" "$APP/usr/lib/sdl-fallback" "$APP/usr/share/doc/pokedaisy"
 find "$WORK/pokedaisy-linux" -maxdepth 2 -type f -name pokedaisy-linux -exec cp {} "$APP/usr/lib/pokedaisy/" \;
 for c in gbc gba ds; do find "$WORK/pokedaisy_${c}_libretro" -maxdepth 2 -name "pokedaisy_${c}_libretro.so" -exec cp {} "$APP/usr/lib/pokedaisy/" \; ; done
+[ -n "$MELON_SO" ] && [ -f "$MELON_SO" ] && cp "$MELON_SO" "$APP/usr/lib/pokedaisy/pokedaisy_ds_melonds_libretro.so"
 az=$(find "$WORK/azahar" -name 'azahar_libretro.so' 2>/dev/null | head -1)
 [ -n "$az" ] && cp "$az" "$APP/usr/lib/pokedaisy/azahar_libretro.so"
 cp -L "$SDL_PREFIX/lib/libSDL2-2.0.so.0" "$APP/usr/lib/sdl-fallback/"

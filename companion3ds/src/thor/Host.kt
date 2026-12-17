@@ -13,10 +13,12 @@ package thor
  *                       'T' down x y            the game's touch screen pressed at x y of 320 x 240 (or let go)
  *                       'N' len utf8            a notice on the top screen
  *                       'S' / 'O' id len path   a state saved to / loaded from path (answered 'D' id 1 ok-byte)
+ *                       'A' op slot             a STATES tab tap: 0 save, 1 load, 2 delete, 3 undo save, 4 undo load
  *   stdin  <- frontend: 'D' id len bytes        a read's answer (len 0xFFFFFFFF: none)
  *                       'P' action x y          a finger on the bottom screen (0 down, 1 move, 2 up; its pixels)
  *                       'X'                     the game's X pressed (the X menu opening)
  *                       'K'                     a state was loaded
+ *                       'J'                     a STATES tab tap done
  *                       'Q'                     the game is closing
  * Every number big-endian. The shared file: a 64-byte header (little-endian: seq, the buffer it's in, width, height,
  * the game screen's place x y w h, 1 while the game screen shows) and two pictures (XRGB words).
@@ -81,6 +83,7 @@ object Link {
     @Volatile var quit = false
     @Volatile var onX: () -> Unit = {}
     @Volatile var onStateLoaded: () -> Unit = {}
+    @Volatile var onSlotDone: () -> Unit = {}
 
     fun start() {
         Thread({
@@ -102,6 +105,7 @@ object Link {
                         }
                         'X' -> onX()
                         'K' -> onStateLoaded()
+                        'J' -> onSlotDone()
                         'Q' -> break
                     }
                 }
@@ -141,6 +145,11 @@ object Link {
     /** The game's touch screen pressed at ([x], [y]) of its 320 x 240, or let go (N3dsBattleTaps' touch). */
     fun touch(down: Boolean, x: Int, y: Int) = synchronized(out) {
         out.writeByte('T'.code); out.writeByte(if (down) 1 else 0); out.writeInt(x); out.writeInt(y); out.flush()
+    }
+
+    /** A STATES tab tap, done by the frontend between two frames. */
+    fun slot(op: Int, index: Int) = synchronized(out) {
+        out.writeByte('A'.code); out.writeByte(op); out.writeByte(index); out.flush()
     }
 
     /** A notice on the top screen (the app's HUD message). */
@@ -1051,6 +1060,23 @@ class Trackers(private val prefs: com.pokedaisy.app.Prefs, private val session: 
     }
 }
 
+/** The STATES tab: the frontend's state (slot 0, the one its hotkeys and menu use) and nine more beside it, each with
+ * the top screen's picture at its save (<state>.png). */
+class ThorSlots(private val base: String?) : com.pokedaisy.app.companion.StateSlots {
+    private fun file(i: Int) = base?.let { File(if (i == 0) it else "$it.$i") }
+    override fun list() = (0..9).map { i ->
+        val f = file(i)
+        val thumb = f?.let { File(it.path + ".png") }?.takeIf { it.isFile }
+        com.pokedaisy.app.companion.StateSlots.Slot(i, f?.isFile == true, f?.lastModified() ?: 0L, thumb?.path, thumb?.lastModified() ?: 0L)
+    }
+    override val currentIndex get() = 0
+    override fun requestSave(index: Int) = Link.slot(0, index)
+    override fun requestLoad(index: Int) = Link.slot(1, index)
+    override fun requestDelete(index: Int) = Link.slot(2, index)
+    override fun requestUndoSave() = Link.slot(3, 0)
+    override fun requestUndoLoad() = Link.slot(4, 0)
+}
+
 /** The activity's battleInput for a 3DS game: the game's own buttons pressed (N3dsBattleTaps). */
 class ThorBattleInput(private val session: Session) : com.pokedaisy.app.companion.BattleInput {
     override val busy get() = session.battleTaps.busy
@@ -1205,6 +1231,7 @@ fun main(args: Array<String>) {
     session.start()
     val settings = ThorSettings(prefs, rom, session, trackers)
     val battleInput = ThorBattleInput(session)
+    val slots = ThorSlots(System.getenv("POKEDAISY_STATE")?.takeIf { it.isNotEmpty() })
     val itemUse = ThorItemUse(session, prefs)
     val frames = Frames(args[2], w, h)
     // The Thor's bottom screen as the app draws it there: 1240 x 1080 at 2.625.
@@ -1217,7 +1244,7 @@ fun main(args: Array<String>) {
             showCompanion = showCompanion,
             onSwitch = { on -> showCompanion = on; prefs.dsBottomCompanion = on },
             companion = {
-                com.pokedaisy.app.companion.ui.CompanionScreen(session.snapshot, null, settings, battleInput, back = back, itemUse = itemUse)
+                com.pokedaisy.app.companion.ui.CompanionScreen(session.snapshot, slots, settings, battleInput, back = back, itemUse = itemUse)
             },
             screen = { m -> Box(m.fillMaxSize().background(Color.Black).onGloballyPositioned { gameRect = it.boundsInRoot() }) },
         )
