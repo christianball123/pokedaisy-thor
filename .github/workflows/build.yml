@@ -104,7 +104,7 @@ jobs:
             libwayland-dev libxkbcommon-dev wayland-protocols libegl-dev libgles-dev libdrm-dev libgbm-dev \
             libpulse-dev libasound2-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libdecor-0-dev zlib1g-dev
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         if: steps.patch.outcome == 'success'
         with: { distribution: temurin, java-version: '17' }
       # Gradle itself, checked against its published SHA-256 (upstream's own wrapper jar is never run).

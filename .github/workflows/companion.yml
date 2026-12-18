@@ -14,7 +14,7 @@ jobs:
       - name: PokeDaisy source
         run: |
           git clone --depth 1 -b "$(cat kit/patches/BASE)" https://gitlab.com/pokedaisy/pokedaisy.git src
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: '17' }
       # Gradle itself, checked against its published SHA-256 (upstream's own wrapper jar is never run).
       - name: Gradle 8.14.3
