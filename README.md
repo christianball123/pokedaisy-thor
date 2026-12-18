@@ -7,6 +7,9 @@ Automatic arm64 AppImage builds of [PokeDaisy](https://gitlab.com/pokedaisy/poke
 - **Both screens, in Game Mode too** (PokeDaisy's own two-screen support since 1.7.2-beta.2): GB / GBC / GBA with the
   companion live on the lower screen, DS with the touch screen there; in Game Mode through the panel ArmadaOS's
   gamescope lends. 3DS games use the same lower screen for the touch screen and the 3DS companion (this kit's).
+  In Game Mode the lower screen is reached the way this kit always did, through ArmadaOS's `armada-run-bottom`
+  (`linux/thor_panel.c`, behind PokeDaisy's own panel interface); PokeDaisy's own lease of the panel only where that
+  isn't there. `POKEDAISY_PANEL=lease` or `=helper` picks one.
 - **Max clocks** while a game runs (`./PokeDaisy-aarch64.AppImage --setup-clocks` once, to allow it without a password).
 - **3DS games** (Pokémon X / Y, Omega Ruby / Alpha Sapphire, Sun / Moon, Ultra Sun / Ultra Moon): Azahar's libretro core,
   built from PokeDaisy's own Azahar with the console-key blob off, so only **decrypted** `.3ds` / `.cci` / `.cxi` play.

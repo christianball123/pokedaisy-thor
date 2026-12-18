@@ -1,18 +1,21 @@
 diff --git a/linux/CMakeLists.txt b/linux/CMakeLists.txt
-index c29e34f..e46134a 100644
+index c29e34f..8b7eeaf 100644
 --- a/linux/CMakeLists.txt
 +++ b/linux/CMakeLists.txt
-@@ -75,7 +75,7 @@ string(REGEX MATCH "\"[^\"]+\"" POCKET_VERSION "${POCKET_VERSION_LINE}")
+@@ -75,7 +75,10 @@ string(REGEX MATCH "\"[^\"]+\"" POCKET_VERSION "${POCKET_VERSION_LINE}")
  file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/../app/build.gradle.kts POCKET_BUILD_LINE REGEX "versionCode = [0-9]+")
  string(REGEX MATCH "[0-9]+" POCKET_BUILD "${POCKET_BUILD_LINE}")
  add_executable(pokedaisy-linux main.c library.c licenses.c test_runs.c bug_report.c cover_png.c side_bars.c rom_zip.c texture_pack.c shared_save.c status_bar.c web.c ra.c settings_file.c
 -  discord.c pick.c screenscraper.c second_panel.c)
-+  discord.c pick.c screenscraper.c second_panel.c n3ds_game.c n3ds_host.c)
++  discord.c pick.c screenscraper.c second_panel.c n3ds_game.c n3ds_host.c thor_panel.c)
++# The Thor build: PokeDaisy's own lower-panel lease under other names, thor_panel.c's second_panel_* in front of it.
++set_source_files_properties(second_panel.c PROPERTIES COMPILE_DEFINITIONS
++  "second_panel_offered=lease_panel_offered;second_panel_open=lease_panel_open;second_panel_poll=lease_panel_poll;second_panel_show=lease_panel_show;second_panel_touch=lease_panel_touch;second_panel_close=lease_panel_close")
  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
    include(CheckIncludeFile)
    check_include_file(drm/drm_mode.h HAVE_DRM_HEADERS) # the kernel's
 diff --git a/linux/main.c b/linux/main.c
-index c22733a..2ef3be8 100644
+index c22733a..90d1cc9 100644
 --- a/linux/main.c
 +++ b/linux/main.c
 @@ -109,6 +109,8 @@ static bool open_url(const char *url) {
@@ -750,7 +753,18 @@ index c22733a..2ef3be8 100644
    if (page) {
      // The list dimmed behind it, as the game list's own windows dim it.
      pd_unclip(&overlay); // the list's own drawing may have left a clip: the dim covers the whole picture
-@@ -8863,6 +9249,20 @@ int main(int argc, char **argv) {
+@@ -8641,6 +9027,10 @@ static void exe_dir(const char *argv0) {
+   snprintf(exeDir, sizeof exeDir, "%s", p);
+ }
+ int main(int argc, char **argv) {
++  if (argc == 3 && !strcmp(argv[1], "--bottom-helper")) { // the Thor build's lower-screen helper (thor_panel.c)
++    extern int thor_bottom_helper(const char *path);
++    return thor_bottom_helper(argv[2]);
++  }
+ #ifdef PD_UWP
+   /* A packaged app has no console and can write nothing beside its exe: DATA (roms, saves, states, host.ini) lives in
+    * the app's local folder, and stderr, where the host says what it is doing, goes to a file there. The cores stay in
+@@ -8863,6 +9253,20 @@ int main(int argc, char **argv) {
    if (!SDL_GetRendererInfo(renderer, &rendererInfo))
      fprintf(stderr, "Video backend: %s\n", rendererInfo.name);
    dual_apply();
@@ -1554,4 +1568,543 @@ index 0000000..e5c4edd
 + * its touch screen. */
 +bool n3ds_host_touch(int x, int y, bool down, long *u, long *v);
 +
++#endif
+diff --git a/linux/thor_panel.c b/linux/thor_panel.c
+new file mode 100644
+index 0000000..edb765b
+--- /dev/null
++++ b/linux/thor_panel.c
+@@ -0,0 +1,533 @@
++/* The AYN Thor build's lower panel in Game Mode (second_panel.h's functions, in front of PokeDaisy's own).
++ *
++ * PokeDaisy's own way (second_panel.c, compiled here under lease_panel_* names: CMakeLists.txt) asks ArmadaOS's
++ * gamescope to lend it the lower panel. The Thor build's way, which worked on the Thor before PokeDaisy had its own:
++ * a copy of this program started as a client of ArmadaOS's lower gamescope through armada-run-bottom
++ * (--bottom-helper FILE), showing a picture shared through a file and writing its touches back. That one is used
++ * where ArmadaOS has it; the lease otherwise (or always with POKEDAISY_PANEL=lease; POKEDAISY_PANEL=helper never
++ * leases). Either way the host sees the same panel: a picture in memory and its touches. */
++#include "second_panel.h"
++#if defined(__linux__) && !defined(PD_SWITCH)
++#include <SDL.h>
++#include <SDL_syswm.h>
++#include <dirent.h>
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <glob.h>
++#include <limits.h>
++#include <signal.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#ifndef PD_THOR_BUILD
++#define PD_THOR_BUILD "dev-thor"
++#endif
++
++bool lease_panel_offered(void);
++bool lease_panel_open(int *w, int *h);
++bool lease_panel_poll(void);
++void lease_panel_show(const uint32_t *px, int stride);
++enum panel_touch lease_panel_touch(int *x, int *y);
++void lease_panel_close(void);
++
++#define BOTTOM_MAX_W 1240 // the Thor's whole lower screen
++#define BOTTOM_MAX_H 1080
++struct bottom_shm {
++  uint32_t magic;            // BOTTOM_MAGIC once set up
++  uint32_t seq;              // odd while the picture is being written
++  uint32_t w, h;             // the picture (XRGB8888, BOTTOM_MAX_W pitch); 0 = black
++  uint32_t quit;             // the game is closing: the helper leaves
++  uint32_t helperW, helperH; // the helper's screen, once it is up
++  uint32_t touchDown, touchU, touchV, touchTaps; // the finger over the picture, 0-65535 across it
++  uint32_t pixels[BOTTOM_MAX_W * BOTTOM_MAX_H];
++};
++#define BOTTOM_MAGIC 0x50444254u
++
++static enum { WAY_NONE, WAY_HELPER, WAY_LEASE } way;
++static struct bottom_shm *shm;
++static char shmPath[PATH_MAX];
++static pid_t helperPid;
++static int panelW, panelH;
++
++/* ---- the helper's side: started as a client of ArmadaOS's lower gamescope ---- */
++
++static SDL_Rect fit_rect(int ow, int oh, int w, int h) {
++  SDL_Rect r = {0, 0, ow, oh};
++  if (w <= 0 || h <= 0)
++    return r;
++  if ((long)ow * h < (long)oh * w)
++    r.h = (int)((long)ow * h / w);
++  else
++    r.w = (int)((long)oh * w / h);
++  r.x = (ow - r.w) / 2;
++  r.y = (oh - r.h) / 2;
++  return r;
++}
++/* gamescope shows one window per screen: the one whose app id is the base layer's (Steam sets that on the top
++ * screen; nothing does on the bottom one), else its own pick, which can be another client there (Plasma Mobile).
++ * The helper's window gets an app id and is made the bottom gamescope's base layer, through Xlib loaded at run time. */
++static void helper_claim_focus(SDL_Window *w) {
++  SDL_SysWMinfo info;
++  SDL_VERSION(&info.version);
++  if (!SDL_GetWindowWMInfo(w, &info) || info.subsystem != SDL_SYSWM_X11) {
++    fprintf(stderr, "bottom helper: not on X11 (%s), can't claim the screen\n", SDL_GetCurrentVideoDriver());
++    return;
++  }
++  void *x = dlopen("libX11.so.6", RTLD_NOW);
++  if (!x) {
++    fprintf(stderr, "bottom helper: no libX11\n");
++    return;
++  }
++  Atom (*intern)(Display *, const char *, Bool) = (Atom(*)(Display *, const char *, Bool))dlsym(x, "XInternAtom");
++  int (*change)(Display *, Window, Atom, Atom, int, int, const unsigned char *, int) =
++      (int (*)(Display *, Window, Atom, Atom, int, int, const unsigned char *, int))dlsym(x, "XChangeProperty");
++  Window (*rootOf)(Display *) = (Window(*)(Display *))dlsym(x, "XDefaultRootWindow");
++  int (*flush)(Display *) = (int (*)(Display *))dlsym(x, "XFlush");
++  if (!intern || !change || !rootOf || !flush)
++    return;
++  Display *d = info.info.x11.display;
++  const long appid = 7769; // any id: only that the base layer names this window's
++  const Atom cardinal = 6; // XA_CARDINAL
++  change(d, info.info.x11.window, intern(d, "STEAM_GAME", False), cardinal, 32, 0 /* PropModeReplace */,
++         (const unsigned char *)&appid, 1);
++  change(d, rootOf(d), intern(d, "GAMESCOPECTRL_BASELAYER_APPID", False), cardinal, 32, 0,
++         (const unsigned char *)&appid, 1);
++  flush(d);
++  fprintf(stderr, "bottom helper: claimed the bottom screen (window %lu)\n", (unsigned long)info.info.x11.window);
++}
++/* What the bottom panel is doing, for the log: lit or not, and its backlight. */
++static void helper_panel_log(const char *when, unsigned frames) {
++  char line[512] = "", buf[64];
++  glob_t g;
++  if (glob("/sys/class/drm/card*-DSI-1/enabled", 0, NULL, &g) == 0) {
++    for (size_t i = 0; i < g.gl_pathc; i++) {
++      FILE *f = fopen(g.gl_pathv[i], "r");
++      if (f && fgets(buf, sizeof buf, f)) {
++        buf[strcspn(buf, "\n")] = 0;
++        snprintf(line + strlen(line), sizeof line - strlen(line), " DSI-1 %s", buf);
++      }
++      if (f)
++        fclose(f);
++    }
++    globfree(&g);
++  }
++  if (glob("/sys/class/backlight/*dsi.0/brightness", 0, NULL, &g) == 0) {
++    FILE *f = g.gl_pathc ? fopen(g.gl_pathv[0], "r") : NULL;
++    if (f && fgets(buf, sizeof buf, f)) {
++      buf[strcspn(buf, "\n")] = 0;
++      snprintf(line + strlen(line), sizeof line - strlen(line), ", backlight %s", buf);
++    }
++    if (f)
++      fclose(f);
++    globfree(&g);
++  }
++  fprintf(stderr, "bottom helper %s: %u pictures shown,%s\n", when, frames, line[0] ? line : " panel state unknown");
++}
++/* The bottom gamescope's own Xwayland: the DISPLAY its children got, read from one of them (bottom-gamescope-ready
++ * stays as `sleep infinity`, with ARMADA_BOTTOM_GAMESCOPE_PID in its environment). "" when none is found. */
++static void bottom_xdisplay(char *out, size_t n) {
++  out[0] = 0;
++  DIR *d = opendir("/proc");
++  struct dirent *e;
++  while (d && (e = readdir(d)) && !out[0]) {
++    if (e->d_name[0] < '1' || e->d_name[0] > '9')
++      continue;
++    static char env[65536];
++    char p[300];
++    snprintf(p, sizeof p, "/proc/%s/environ", e->d_name);
++    int fd = open(p, O_RDONLY);
++    if (fd < 0)
++      continue;
++    ssize_t len = read(fd, env, sizeof env - 1);
++    close(fd);
++    if (len <= 0)
++      continue;
++    env[len] = 0;
++    bool bottom = false;
++    const char *display = NULL;
++    for (char *v = env; v < env + len; v += strlen(v) + 1) {
++      if (!strncmp(v, "ARMADA_BOTTOM_GAMESCOPE_PID=", 28))
++        bottom = true;
++      if (!strncmp(v, "DISPLAY=", 8))
++        display = v + 8;
++    }
++    if (bottom && display && *display)
++      snprintf(out, n, "%s", display);
++  }
++  if (d)
++    closedir(d);
++}
++/* Started as a client of ArmadaOS's bottom gamescope: shows the shared picture full screen and writes its touches back. */
++int thor_bottom_helper(const char *path) {
++  fprintf(stderr, "bottom helper: build %s\n", PD_THOR_BUILD);
++  int fd = open(path, O_RDWR);
++  struct bottom_shm *b = fd >= 0 ? mmap(NULL, sizeof *b, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
++  if (b == MAP_FAILED || b->magic != BOTTOM_MAGIC) {
++    fprintf(stderr, "bottom helper: no shared picture at %s\n", path);
++    return 1;
++  }
++  close(fd);
++  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
++  SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // the fingers themselves, below
++  fprintf(stderr, "bottom helper: DISPLAY=%s WAYLAND_DISPLAY=%s\n", getenv("DISPLAY") ? getenv("DISPLAY") : "",
++          getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "");
++  // The bottom gamescope is its Wayland socket (gamescope-secondary). DISPLAY here is the game's own, the top screen's
++  // Xwayland, kept from the game's environment: going there put this window on the top screen, never the bottom.
++  SDL_version sv;
++  SDL_GetVersion(&sv);
++  fprintf(stderr, "bottom helper: SDL %d.%d.%d (%s)%s\n", sv.major, sv.minor, sv.patch, SDL_GetRevision(),
++          getenv("POCKET_HELPER_BUNDLED") ? ", the AppImage's own" : "");
++  const char *mainDisplay = getenv("POCKET_MAIN_DISPLAY");
++  const char *wl = getenv("WAYLAND_DISPLAY");
++  bool up = false;
++  // 1. The bottom gamescope's Wayland socket (gamescope-secondary).
++  if (wl && *wl && !getenv("POCKET_HELPER_DRIVER")) {
++    char sock[PATH_MAX];
++    snprintf(sock, sizeof sock, "%s/%s", getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "", wl);
++    char *keep = getenv("DISPLAY") ? strdup(getenv("DISPLAY")) : NULL;
++    setenv("SDL_VIDEODRIVER", "wayland", 1);
++    unsetenv("DISPLAY");
++    up = SDL_Init(SDL_INIT_VIDEO) == 0;
++    if (!up) {
++      fprintf(stderr, "bottom helper: wayland on %s (%s): %s\n", sock, access(sock, F_OK) ? "missing" : "there",
++              SDL_GetError());
++      SDL_Quit();
++      // 2. The same with the AppImage's own SDL (the system's may lack Wayland, or refuse gamescope's).
++      const char *fallback = getenv("POKEDAISY_SDL_FALLBACK");
++      char self[PATH_MAX];
++      ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
++      if (fallback && *fallback && !getenv("POCKET_HELPER_BUNDLED") && n > 0) {
++        self[n] = 0;
++        setenv("LD_LIBRARY_PATH", fallback, 1);
++        setenv("POCKET_HELPER_BUNDLED", "1", 1);
++        if (keep)
++          setenv("DISPLAY", keep, 1);
++        unsetenv("SDL_VIDEODRIVER");
++        fprintf(stderr, "bottom helper: trying again with the AppImage's SDL\n");
++        execl(self, self, "--bottom-helper", path, (char *)NULL);
++      }
++    }
++    free(keep);
++  }
++  // 3. The bottom gamescope's Xwayland, found from its children - never the game's own (the top screen).
++  if (!up) {
++    char x[64];
++    bottom_xdisplay(x, sizeof x);
++    fprintf(stderr, "bottom helper: bottom Xwayland %s\n", x[0] ? x : "not found");
++    if (x[0] && strcmp(x, mainDisplay ? mainDisplay : "")) {
++      setenv("DISPLAY", x, 1);
++      setenv("SDL_VIDEODRIVER", "x11", 1);
++      up = SDL_Init(SDL_INIT_VIDEO) == 0;
++      if (!up)
++        fprintf(stderr, "bottom helper: x11 on %s: %s\n", x, SDL_GetError());
++    }
++  }
++  if (!up) {
++    fprintf(stderr, "bottom helper: no way onto the bottom screen\n");
++    return 1;
++  }
++  SDL_DisplayMode m = {0};
++  SDL_GetCurrentDisplayMode(0, &m);
++  SDL_Window *w = SDL_CreateWindow("PokeDaisy Bottom Screen", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
++                                   m.w > 0 ? m.w : 1240, m.h > 0 ? m.h : 1080, SDL_WINDOW_FULLSCREEN_DESKTOP);
++  SDL_Renderer *r = w ? SDL_CreateRenderer(w, -1, SDL_RENDERER_PRESENTVSYNC) : NULL;
++  if (!r && w)
++    r = SDL_CreateRenderer(w, -1, 0);
++  SDL_Texture *t = r ? SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, BOTTOM_MAX_W,
++                                         BOTTOM_MAX_H) : NULL;
++  if (!t) {
++    fprintf(stderr, "bottom helper: %s\n", SDL_GetError());
++    return 1;
++  }
++  SDL_ShowCursor(SDL_DISABLE);
++  SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
++  // (mainDisplay: above)
++  if (getenv("DISPLAY") && strcmp(getenv("DISPLAY"), ":0") && !(mainDisplay && !strcmp(mainDisplay, getenv("DISPLAY"))))
++    helper_claim_focus(w); // only ever on the bottom gamescope's own Xwayland, never the top screen's
++  SDL_RaiseWindow(w);
++  int ow = 0, oh = 0;
++  SDL_GetRendererOutputSize(r, &ow, &oh);
++  int ww = 0, wh = 0;
++  SDL_GetWindowSize(w, &ww, &wh);
++  __atomic_store_n(&b->helperW, (uint32_t)ow, __ATOMIC_RELEASE);
++  __atomic_store_n(&b->helperH, (uint32_t)oh, __ATOMIC_RELEASE);
++  fprintf(stderr, "bottom helper: %dx%d on %s\n", ow, oh, SDL_GetCurrentVideoDriver());
++  helper_panel_log("start", 0);
++  unsigned pictures = 0, loops = 0;
++  uint32_t shown = ~0u, pw = 0, ph = 0;
++  SDL_Rect place = {0, 0, 0, 0};
++  SDL_FingerID finger = 0;
++  bool fingerOn = false;
++  const pid_t game = getppid();
++  for (bool on = true; on && !__atomic_load_n(&b->quit, __ATOMIC_ACQUIRE);) {
++    if (getppid() != game)
++      break; // the game is gone
++    SDL_Event e;
++    while (SDL_PollEvent(&e)) {
++      if (e.type == SDL_QUIT)
++        on = false;
++      if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
++        SDL_GetRendererOutputSize(r, &ow, &oh);
++        SDL_GetWindowSize(w, &ww, &wh);
++      }
++      // A finger, or (without touch) the mouse: where on the picture, 0-65535 across it.
++      bool isDown = false, isUp = false, isMove = false;
++      float fx = 0, fy = 0;
++      if ((e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION || e.type == SDL_FINGERUP) &&
++          (!fingerOn || e.tfinger.fingerId == finger || e.type == SDL_FINGERDOWN)) {
++        if (e.type == SDL_FINGERDOWN && fingerOn)
++          continue; // one finger at a time
++        fx = e.tfinger.x * ow, fy = e.tfinger.y * oh;
++        isDown = e.type == SDL_FINGERDOWN, isUp = e.type == SDL_FINGERUP, isMove = e.type == SDL_FINGERMOTION;
++        finger = e.tfinger.fingerId;
++      } else if ((e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) && e.button.which != SDL_TOUCH_MOUSEID) {
++        fx = ww ? (float)e.button.x * ow / ww : 0, fy = wh ? (float)e.button.y * oh / wh : 0;
++        isDown = e.type == SDL_MOUSEBUTTONDOWN, isUp = !isDown;
++      } else if (e.type == SDL_MOUSEMOTION && e.motion.which != SDL_TOUCH_MOUSEID && fingerOn) {
++        fx = ww ? (float)e.motion.x * ow / ww : 0, fy = wh ? (float)e.motion.y * oh / wh : 0;
++        isMove = true;
++      } else
++        continue;
++      if (place.w > 0 && place.h > 0) {
++        long u = (long)((fx - place.x) * 65536 / place.w), v = (long)((fy - place.y) * 65536 / place.h);
++        u = u < 0 ? 0 : u > 65535 ? 65535 : u;
++        v = v < 0 ? 0 : v > 65535 ? 65535 : v;
++        b->touchU = (uint32_t)u;
++        b->touchV = (uint32_t)v;
++      }
++      if (isDown && place.w > 0) {
++        fingerOn = true;
++        __atomic_add_fetch(&b->touchTaps, 1, __ATOMIC_ACQ_REL);
++        __atomic_store_n(&b->touchDown, 1, __ATOMIC_RELEASE);
++      } else if (isUp) {
++        fingerOn = false;
++        __atomic_store_n(&b->touchDown, 0, __ATOMIC_RELEASE);
++      }
++      (void)isMove;
++    }
++    const uint32_t seq = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
++    if (seq != shown && !(seq & 1)) {
++      const uint32_t nw = b->w, nh = b->h;
++      if (nw && nh && nw <= BOTTOM_MAX_W && nh <= BOTTOM_MAX_H) {
++        SDL_Rect area = {0, 0, (int)nw, (int)nh};
++        SDL_UpdateTexture(t, &area, b->pixels, BOTTOM_MAX_W * 4);
++      }
++      if (__atomic_load_n(&b->seq, __ATOMIC_ACQUIRE) == seq) // not torn: else again next time
++        shown = seq, pw = nw, ph = nh, pictures++;
++    }
++    if (++loops == 120 || loops == 600 || loops == 1800)
++      helper_panel_log(loops == 120 ? "after 2 s" : loops == 600 ? "after 10 s" : "after 30 s", pictures);
++    SDL_RenderClear(r);
++    place = (SDL_Rect){0, 0, 0, 0};
++    if (pw && ph) {
++      place = fit_rect(ow, oh, (int)pw, (int)ph);
++      SDL_Rect src = {0, 0, (int)pw, (int)ph};
++      SDL_RenderCopy(r, t, &src, &place);
++    }
++    SDL_RenderPresent(r); // vsync paces this loop
++  }
++  SDL_Quit();
++  return 0;
++}
++
++/* ---- the game's side ---- */
++
++static bool helper_possible(void) {
++  const char *runtime = getenv("XDG_RUNTIME_DIR");
++  char envFile[PATH_MAX];
++  if (!runtime)
++    return false;
++  snprintf(envFile, sizeof envFile, "%s/armada-bottom-env", runtime);
++  const char *runner = getenv("POCKET_RUN_BOTTOM") ? getenv("POCKET_RUN_BOTTOM") : "/usr/bin/armada-run-bottom";
++  return !access(envFile, R_OK) && !access(runner, X_OK);
++}
++
++/* Starts the helper on the lower gamescope and shares the picture with it. */
++static bool helper_start(void) {
++  const char *runtime = getenv("XDG_RUNTIME_DIR");
++  const char *runner = getenv("POCKET_RUN_BOTTOM") ? getenv("POCKET_RUN_BOTTOM") : "/usr/bin/armada-run-bottom";
++  char self[PATH_MAX];
++  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
++  if (!runtime || n <= 0)
++    return false;
++  self[n] = 0;
++  snprintf(shmPath, sizeof shmPath, "%s/pokedaisy-bottom-%d", runtime, (int)getpid());
++  int fd = open(shmPath, O_RDWR | O_CREAT | O_TRUNC, 0600);
++  if (fd < 0 || ftruncate(fd, sizeof *shm)) {
++    if (fd >= 0)
++      close(fd);
++    return false;
++  }
++  shm = mmap(NULL, sizeof *shm, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  close(fd);
++  if (shm == MAP_FAILED) {
++    shm = NULL;
++    unlink(shmPath);
++    return false;
++  }
++  memset(shm, 0, offsetof(struct bottom_shm, pixels));
++  shm->magic = BOTTOM_MAGIC;
++  char libs[PATH_MAX * 2];
++  snprintf(libs, sizeof libs, "LD_LIBRARY_PATH=%s", getenv("LD_LIBRARY_PATH") ? getenv("LD_LIBRARY_PATH") : "");
++  setenv("POCKET_MAIN_DISPLAY", getenv("DISPLAY") ? getenv("DISPLAY") : "", 1); // the helper must not use it
++  helperPid = fork();
++  if (helperPid == 0) {
++    prctl(PR_SET_PDEATHSIG, SIGTERM);
++    execl(runner, runner, "--defaults", "--", "/usr/bin/env", libs, self, "--bottom-helper", shmPath, (char *)NULL);
++    _exit(127);
++  }
++  if (helperPid < 0) {
++    munmap(shm, sizeof *shm);
++    shm = NULL;
++    unlink(shmPath);
++    return false;
++  }
++  fprintf(stderr, "Second panel: Game Mode, the lower screen through %s (helper %d)\n", runner, (int)helperPid);
++  return true;
++}
++
++static bool helper_alive(void) {
++  return shm && helperPid > 0 && waitpid(helperPid, NULL, WNOHANG) == 0;
++}
++
++static bool helper_up(void) {
++  return helper_alive() && __atomic_load_n(&shm->helperW, __ATOMIC_ACQUIRE) > 0;
++}
++
++static void helper_stop(void) {
++  if (!shm)
++    return;
++  __atomic_store_n(&shm->quit, 1, __ATOMIC_RELEASE);
++  for (int i = 0; i < 50 && helperPid > 0 && waitpid(helperPid, NULL, WNOHANG) == 0; i++)
++    usleep(10000);
++  if (helperPid > 0 && waitpid(helperPid, NULL, WNOHANG) == 0) {
++    kill(helperPid, SIGTERM);
++    waitpid(helperPid, NULL, 0);
++  }
++  helperPid = 0;
++  munmap(shm, sizeof *shm);
++  shm = NULL;
++  unlink(shmPath);
++}
++
++bool second_panel_offered(void) {
++  const char *want = getenv("POKEDAISY_PANEL");
++  if (!(want && !strcmp(want, "lease")) && helper_possible()) {
++    way = WAY_HELPER;
++    fprintf(stderr, "Second panel: ArmadaOS's lower gamescope (armada-run-bottom)\n");
++    return true;
++  }
++  if (!(want && !strcmp(want, "helper")) && lease_panel_offered()) {
++    way = WAY_LEASE;
++    return true;
++  }
++  way = WAY_NONE;
++  return false;
++}
++
++bool second_panel_open(int *w, int *h) {
++  if (way == WAY_LEASE)
++    return lease_panel_open(w, h);
++  if (way != WAY_HELPER)
++    return false;
++  if (!helper_alive()) {
++    helper_stop();
++    if (!helper_start())
++      return false;
++  }
++  // The helper says its screen once it is up (a second or two).
++  for (int i = 0; i < 400 && helper_alive() && !__atomic_load_n(&shm->helperW, __ATOMIC_ACQUIRE); i++)
++    usleep(10000);
++  if (!helper_up()) {
++    fprintf(stderr, "Second panel: the helper isn't up yet\n");
++    return false; // second_panel_poll turns true once it is
++  }
++  panelW = (int)shm->helperW, panelH = (int)shm->helperH;
++  if (panelW > BOTTOM_MAX_W || panelH > BOTTOM_MAX_H)
++    panelW = BOTTOM_MAX_W, panelH = BOTTOM_MAX_H; // shown scaled to fit by the helper
++  *w = panelW, *h = panelH;
++  return true;
++}
++
++bool second_panel_poll(void) {
++  if (way == WAY_LEASE)
++    return lease_panel_poll();
++  return way == WAY_HELPER && helper_up();
++}
++
++void second_panel_show(const uint32_t *px, int stride) {
++  if (way == WAY_LEASE) {
++    lease_panel_show(px, stride);
++    return;
++  }
++  if (way != WAY_HELPER || !shm || !px || panelW <= 0)
++    return;
++  __atomic_add_fetch(&shm->seq, 1, __ATOMIC_ACQ_REL); // odd: writing
++  for (int y = 0; y < panelH; y++)
++    memcpy(shm->pixels + (size_t)y * BOTTOM_MAX_W, px + (size_t)y * stride, (size_t)panelW * 4);
++  shm->w = (uint32_t)panelW;
++  shm->h = (uint32_t)panelH;
++  __atomic_add_fetch(&shm->seq, 1, __ATOMIC_ACQ_REL); // even: done
++}
++
++/* The helper's finger as the panel's touches: a press that came and went between two looks is a press and a lift. */
++enum panel_touch second_panel_touch(int *x, int *y) {
++  if (way == WAY_LEASE)
++    return lease_panel_touch(x, y);
++  static bool down;
++  static int queued; // what the next calls give first: 1 a press, 2 a lift, 3 a press then a lift
++  static uint32_t taps, lastU = ~0u, lastV = ~0u;
++  if (way != WAY_HELPER || !shm || panelW <= 0)
++    return PANEL_TOUCH_NONE;
++  const uint32_t u = shm->touchU, v = shm->touchV;
++  *x = (int)((long)u * panelW / 65536), *y = (int)((long)v * panelH / 65536);
++  if (queued) {
++    const int q = queued;
++    queued = q == 3 ? 2 : 0;
++    if (q == 2) {
++      down = false;
++      return PANEL_TOUCH_UP;
++    }
++    down = true;
++    lastU = u, lastV = v;
++    return PANEL_TOUCH_DOWN;
++  }
++  const uint32_t nowTaps = __atomic_load_n(&shm->touchTaps, __ATOMIC_ACQUIRE);
++  const bool nowDown = __atomic_load_n(&shm->touchDown, __ATOMIC_ACQUIRE) != 0;
++  if (nowTaps != taps) { // a new press since the last look
++    taps = nowTaps;
++    if (down) { // the last one's lift first
++      down = false;
++      queued = nowDown ? 1 : 3;
++      return PANEL_TOUCH_UP;
++    }
++    down = true;
++    lastU = u, lastV = v;
++    if (!nowDown)
++      queued = 2; // already lifted: a tap
++    return PANEL_TOUCH_DOWN;
++  }
++  if (down && !nowDown) {
++    down = false;
++    return PANEL_TOUCH_UP;
++  }
++  if (down && (u != lastU || v != lastV)) {
++    lastU = u, lastV = v;
++    return PANEL_TOUCH_MOVE;
++  }
++  return PANEL_TOUCH_NONE;
++}
++
++void second_panel_close(void) {
++  if (way == WAY_LEASE)
++    lease_panel_close();
++  else if (way == WAY_HELPER)
++    helper_stop();
++}
 +#endif
