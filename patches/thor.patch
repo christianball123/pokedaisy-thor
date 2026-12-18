@@ -1571,10 +1571,10 @@ index 0000000..e5c4edd
 +#endif
 diff --git a/linux/thor_panel.c b/linux/thor_panel.c
 new file mode 100644
-index 0000000..edb765b
+index 0000000..f0f282f
 --- /dev/null
 +++ b/linux/thor_panel.c
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,797 @@
 +/* The AYN Thor build's lower panel in Game Mode (second_panel.h's functions, in front of PokeDaisy's own).
 + *
 + * PokeDaisy's own way (second_panel.c, compiled here under lease_panel_* names: CMakeLists.txt) asks ArmadaOS's
@@ -1601,6 +1601,20 @@ index 0000000..edb765b
 +#include <sys/prctl.h>
 +#include <sys/wait.h>
 +#include <unistd.h>
++#include <errno.h>
++#include <linux/input.h>
++#include <sys/ioctl.h>
++#if defined(__has_include)
++#if __has_include(<drm/drm_mode.h>)
++#define THOR_DRM 1
++#include <drm/drm.h>
++#include <drm/drm_mode.h>
++#elif __has_include(<libdrm/drm_mode.h>)
++#define THOR_DRM 1
++#include <libdrm/drm.h>
++#include <libdrm/drm_mode.h>
++#endif
++#endif
 +
 +#ifndef PD_THOR_BUILD
 +#define PD_THOR_BUILD "dev-thor"
@@ -1970,7 +1984,7 @@ index 0000000..edb765b
 +}
 +
 +static bool helper_alive(void) {
-+  return shm && helperPid > 0 && waitpid(helperPid, NULL, WNOHANG) == 0;
++  return shm && helperPid > 0 && (waitpid(helperPid, NULL, WNOHANG) == 0 || (errno == ECHILD && kill(helperPid, 0) == 0));
 +}
 +
 +static bool helper_up(void) {
@@ -1991,6 +2005,246 @@ index 0000000..edb765b
 +  munmap(shm, sizeof *shm);
 +  shm = NULL;
 +  unlink(shmPath);
++}
++
++/* ---- the lower touch screen, read by the game itself ----
++ * ArmadaOS's main gamescope drops the lower touch screen's touches, so the helper's window may never get them: the
++ * device is read here (as PokeDaisy's own panel code does), the helper's touches used only while this has none. */
++static int tsFd = -1;
++static bool tsMany, tsUpright, tsLost, tsSeen; // tsSeen: a touch came this way: the helper's are ignored from then on
++static int tsTurn;                             // how the panel sits: the picture's turn on it (DRM "panel orientation")
++static struct {
++  int min, max;
++} tsAxis[2];
++static struct {
++  bool down;
++  int at[2];
++} tsFingers[16];
++static int tsSlot, tsHeld = -1, tsLastDown = -1, tsHeldAt[2];
++static struct {
++  enum panel_touch act;
++  int x, y;
++} tsQueue[64];
++static int tsHead, tsCount;
++
++#ifdef THOR_DRM
++#define THOR_PTR(p) ((uint64_t)(uintptr_t)(p))
++static int tdrm(int fd, unsigned long request, void *arg) {
++  int r;
++  do
++    r = ioctl(fd, request, arg);
++  while (r < 0 && (errno == EINTR || errno == EAGAIN));
++  return r;
++}
++/* The lower panel's "panel orientation": the connected panel whose mode is the picture's size either way round. */
++static int drm_lower_turn(int w, int h, bool *found) {
++  *found = false;
++  for (int card = 0; card < 4 && !*found; card++) {
++    char path[64];
++    snprintf(path, sizeof path, "/dev/dri/card%d", card);
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++      continue;
++    uint32_t conns[16] = {0};
++    struct drm_mode_card_res res = {.count_connectors = 16, .connector_id_ptr = THOR_PTR(conns)};
++    if (!tdrm(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) && res.count_connectors <= 16)
++      for (uint32_t i = 0; i < res.count_connectors && !*found; i++) {
++        struct drm_mode_modeinfo modes[32];
++        memset(modes, 0, sizeof modes);
++        struct drm_mode_get_connector c = {.connector_id = conns[i], .count_modes = 32, .modes_ptr = THOR_PTR(modes)};
++        if (tdrm(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) || c.connection != 1 || !c.count_modes || c.count_modes > 32)
++          continue;
++        const int mw = modes[0].hdisplay, mh = modes[0].vdisplay;
++        if (!((mw == w && mh == h) || (mw == h && mh == w)))
++          continue;
++        uint32_t ids[64];
++        uint64_t values[64];
++        struct drm_mode_obj_get_properties q = {.obj_id = conns[i], .obj_type = DRM_MODE_OBJECT_CONNECTOR,
++                                                .count_props = 64, .props_ptr = THOR_PTR(ids), .prop_values_ptr = THOR_PTR(values)};
++        if (tdrm(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q) || q.count_props > 64)
++          continue;
++        int turn = 0;
++        for (uint32_t k = 0; k < q.count_props; k++) {
++          struct drm_mode_property_enum e[8];
++          struct drm_mode_get_property head = {.prop_id = ids[k]};
++          struct drm_mode_get_property pe = {.prop_id = ids[k], .count_enum_blobs = 8, .enum_blob_ptr = THOR_PTR(e)};
++          if (tdrm(fd, DRM_IOCTL_MODE_GETPROPERTY, &head) || strncmp(head.name, "panel orientation", sizeof head.name) ||
++              tdrm(fd, DRM_IOCTL_MODE_GETPROPERTY, &pe))
++            continue;
++          for (uint32_t j = 0; j < pe.count_enum_blobs && j < 8; j++)
++            if (e[j].value == values[k])
++              turn = !strcmp(e[j].name, "Right Side Up") ? 270 : !strcmp(e[j].name, "Left Side Up") ? 90
++                     : !strcmp(e[j].name, "Upside Down") ? 180 : 0;
++        }
++        fprintf(stderr, "Second panel: %s connector %u, %dx%d, turned %d\n", path, conns[i], mw, mh, turn);
++        *found = true;
++        close(fd);
++        return turn;
++      }
++    close(fd);
++  }
++  return 0;
++}
++#endif
++
++static void ts_say(enum panel_touch act, const int at[2]) {
++  if (tsCount == 64 || panelW <= 0)
++    return;
++  double t[2], u, v;
++  for (int i = 0; i < 2; i++) {
++    const int span = tsAxis[i].max - tsAxis[i].min;
++    t[i] = span > 0 ? (double)(at[i] - tsAxis[i].min) / span : 0;
++    t[i] = t[i] < 0 ? 0 : t[i] > 1 ? 1 : t[i];
++  }
++  const int by = tsUpright ? 0 : tsTurn;
++  u = by == 270 ? t[1] : by == 180 ? 1 - t[0] : by == 90 ? 1 - t[1] : t[0];
++  v = by == 270 ? 1 - t[0] : by == 180 ? 1 - t[1] : by == 90 ? t[0] : t[1];
++  const int n = (tsHead + tsCount++) % 64;
++  tsQueue[n].act = act;
++  tsQueue[n].x = (int)(u * (panelW - 1) + 0.5);
++  tsQueue[n].y = (int)(v * (panelH - 1) + 0.5);
++  if (!tsSeen)
++    fprintf(stderr, "Second panel: touches read from the touch screen itself\n");
++  tsSeen = true;
++}
++static void ts_report(void) { // the pointer follows the newest finger (the Thor's lower panel can keep a gone one)
++  if (tsHeld >= 0 && (!tsFingers[tsHeld].down || (tsLastDown >= 0 && tsLastDown != tsHeld))) {
++    ts_say(PANEL_TOUCH_UP, tsHeldAt);
++    tsHeld = -1;
++  }
++  const bool starts = tsLastDown >= 0 && tsFingers[tsLastDown].down && tsHeld < 0;
++  if (starts)
++    tsHeld = tsLastDown;
++  tsLastDown = -1;
++  if (tsHeld < 0)
++    return;
++  const int *at = tsFingers[tsHeld].at;
++  if (starts || at[0] != tsHeldAt[0] || at[1] != tsHeldAt[1])
++    ts_say(starts ? PANEL_TOUCH_DOWN : PANEL_TOUCH_MOVE, at);
++  memcpy(tsHeldAt, at, sizeof tsHeldAt);
++}
++static void ts_input(const struct input_event *e) {
++  if (e->type == EV_SYN && e->code == SYN_DROPPED) {
++    memset(tsFingers, 0, sizeof tsFingers);
++    tsLastDown = -1;
++    tsLost = true;
++  } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
++    ts_report();
++    tsLost = false;
++  } else if (tsLost)
++    return;
++  else if (e->type == EV_ABS && tsMany) {
++    if (e->code == ABS_MT_SLOT)
++      tsSlot = e->value;
++    if (tsSlot < 0 || tsSlot > 15)
++      return;
++    if (e->code == ABS_MT_TRACKING_ID) {
++      tsFingers[tsSlot].down = e->value >= 0;
++      if (tsFingers[tsSlot].down)
++        tsLastDown = tsSlot;
++    } else if (e->code == ABS_MT_POSITION_X || e->code == ABS_MT_POSITION_Y)
++      tsFingers[tsSlot].at[e->code == ABS_MT_POSITION_Y] = e->value;
++  } else if (!tsMany && e->type == EV_ABS && (e->code == ABS_X || e->code == ABS_Y))
++    tsFingers[0].at[e->code == ABS_Y] = e->value;
++  else if (!tsMany && e->type == EV_KEY && e->code == BTN_TOUCH) {
++    tsFingers[0].down = e->value != 0;
++    if (tsFingers[0].down)
++      tsLastDown = 0;
++  }
++}
++/* ArmadaOS names it bottom_touchscreen (ARMADA_SECONDARY_TOUCHSCREEN, POCKET_SECOND_TOUCH pick another). */
++static void ts_open(void) {
++  if (tsFd >= 0)
++    return;
++  const char *want = getenv("POCKET_SECOND_TOUCH"), *said = getenv("ARMADA_SECONDARY_TOUCHSCREEN");
++  char found[300] = "", name[128] = "";
++  if (want && *want == '/' && !access(want, R_OK))
++    snprintf(found, sizeof found, "%s", want);
++  DIR *d = found[0] ? NULL : opendir("/sys/class/input");
++  for (struct dirent *e; d && !found[0] && (e = readdir(d));) {
++    char path[320], real[PATH_MAX] = "";
++    if (strncmp(e->d_name, "event", 5))
++      continue;
++    snprintf(path, sizeof path, "/sys/class/input/%s/device/name", e->d_name);
++    FILE *f = fopen(path, "r");
++    const bool named = f && fgets(name, sizeof name, f);
++    if (f)
++      fclose(f);
++    if (!named)
++      continue;
++    name[strcspn(name, "\n")] = 0;
++    snprintf(path, sizeof path, "/sys/class/input/%s/device", e->d_name);
++    if (!realpath(path, real))
++      real[0] = 0;
++    if (want && *want ? strstr(name, want) || strstr(real, want)
++                      : !strcmp(name, said && *said ? said : "bottom_touchscreen"))
++      snprintf(found, sizeof found, "/dev/input/%s", e->d_name);
++  }
++  if (d)
++    closedir(d);
++  if (!found[0] || (tsFd = open(found, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) < 0) {
++    fprintf(stderr, "Second panel: the lower touch screen %s%s%s: the helper's touches only\n",
++            found[0] ? found : "wasn't found", found[0] ? ": " : "", found[0] ? strerror(errno) : "");
++    tsFd = -1;
++    return;
++  }
++  struct input_absinfo a[2];
++  memset(a, 0, sizeof a);
++  tsMany = !ioctl(tsFd, EVIOCGABS(ABS_MT_POSITION_X), &a[0]) && !ioctl(tsFd, EVIOCGABS(ABS_MT_POSITION_Y), &a[1]) &&
++           a[0].maximum > a[0].minimum;
++  if (!tsMany && (ioctl(tsFd, EVIOCGABS(ABS_X), &a[0]) || ioctl(tsFd, EVIOCGABS(ABS_Y), &a[1]))) {
++    fprintf(stderr, "Second panel: %s is no touch screen\n", found);
++    close(tsFd);
++    tsFd = -1;
++    return;
++  }
++  for (int i = 0; i < 2; i++)
++    tsAxis[i].min = a[i].minimum, tsAxis[i].max = a[i].maximum;
++  const int sx = a[0].maximum - a[0].minimum, sy = a[1].maximum - a[1].minimum;
++  const char *turnWant = getenv("POCKET_SECOND_TURN");
++  bool known = false;
++  if (turnWant && *turnWant)
++    tsTurn = atoi(turnWant) / 90 * 90 % 360, known = true;
++#ifdef THOR_DRM
++  if (!known)
++    tsTurn = drm_lower_turn(panelW, panelH, &known);
++#endif
++  if (!known) // a touch screen the picture's shape needs no turn; else the Thor's lower panel's (Right Side Up)
++    tsTurn = (sx > sy) == (panelW > panelH) ? 0 : 270;
++  tsUpright = tsTurn % 180 && sx != sy && (sx > sy) == (panelW > panelH);
++  memset(tsFingers, 0, sizeof tsFingers);
++  tsHeld = tsLastDown = -1;
++  tsSlot = tsHead = tsCount = 0;
++  tsLost = tsSeen = false;
++  fprintf(stderr, "Second panel: touch from %s (%s), %dx%d, turn %d%s\n", found, name, sx + 1, sy + 1, tsTurn,
++          tsUpright ? ", already upright" : "");
++}
++static void ts_close(void) {
++  if (tsFd >= 0)
++    close(tsFd);
++  tsFd = -1;
++  tsCount = 0;
++  tsSeen = false;
++}
++static bool ts_next(int *x, int *y, enum panel_touch *act) {
++  struct input_event e[32];
++  while (!tsCount && tsFd >= 0) {
++    const ssize_t n = read(tsFd, e, sizeof e);
++    if (n < (ssize_t)sizeof *e) {
++      if (n < 0 && errno == ENODEV) {
++        close(tsFd);
++        tsFd = -1;
++      }
++      break;
++    }
++    for (int i = 0; i < (int)(n / (ssize_t)sizeof *e); i++)
++      ts_input(&e[i]);
++  }
++  if (!tsCount)
++    return false;
++  *act = tsQueue[tsHead].act, *x = tsQueue[tsHead].x, *y = tsQueue[tsHead].y;
++  tsHead = (tsHead + 1) % 64, tsCount--;
++  return true;
 +}
 +
 +bool second_panel_offered(void) {
@@ -2029,6 +2283,7 @@ index 0000000..edb765b
 +  if (panelW > BOTTOM_MAX_W || panelH > BOTTOM_MAX_H)
 +    panelW = BOTTOM_MAX_W, panelH = BOTTOM_MAX_H; // shown scaled to fit by the helper
 +  *w = panelW, *h = panelH;
++  ts_open();
 +  return true;
 +}
 +
@@ -2062,6 +2317,13 @@ index 0000000..edb765b
 +  static uint32_t taps, lastU = ~0u, lastV = ~0u;
 +  if (way != WAY_HELPER || !shm || panelW <= 0)
 +    return PANEL_TOUCH_NONE;
++  enum panel_touch act;
++  if (ts_next(x, y, &act))
++    return act;
++  if (tsSeen) { // the touch screen itself speaks: the helper's copies of the same touches are left
++    taps = __atomic_load_n(&shm->touchTaps, __ATOMIC_ACQUIRE);
++    return PANEL_TOUCH_NONE;
++  }
 +  const uint32_t u = shm->touchU, v = shm->touchV;
 +  *x = (int)((long)u * panelW / 65536), *y = (int)((long)v * panelH / 65536);
 +  if (queued) {
@@ -2104,7 +2366,9 @@ index 0000000..edb765b
 +void second_panel_close(void) {
 +  if (way == WAY_LEASE)
 +    lease_panel_close();
-+  else if (way == WAY_HELPER)
++  else if (way == WAY_HELPER) {
++    ts_close();
 +    helper_stop();
++  }
 +}
 +#endif
