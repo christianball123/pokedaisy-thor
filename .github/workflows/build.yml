@@ -5,6 +5,9 @@ name: Build PokeDaisy for the AYN Thor
 # the bottom screen, Android save names), builds a native arm64 AppImage, starts it on test cartridges, and
 # publishes it here. The AppImage updates itself from these releases each time it starts.
 # If the patch no longer applies or the test fails, nothing is published: the Thor keeps the last good build.
+# A scheduled run never ends in a failure for that: it opens an issue here ("Thor build needs an update for ...",
+# which GitHub emails about), leaves the run green with a warning, and doesn't try that same version again until the
+# kit changes. The issue closes itself once a build gets through. A run started by hand still fails, to show why.
 on:
   schedule:
     - cron: '23 */6 * * *'
@@ -21,6 +24,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 env:
   UPSTREAM: https://gitlab.com/pokedaisy/pokedaisy.git
@@ -55,11 +59,17 @@ jobs:
           echo "Upstream $tag -> $version"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ "${{ inputs.force }}" = "true" ] || ! gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          else
+          if [ "${{ inputs.force }}" != "true" ] && gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Already built $version."
             echo "build=false" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = "schedule" ] &&
+               gh issue list --repo "$GITHUB_REPOSITORY" --state open --label thor-build --search "\"$version\" in:title" \
+                 --json number --jq length | grep -qv '^0$'; then
+            # Tried already and it didn't get through: the issue says why. A change to the kit makes a new version.
+            echo "::warning::$version didn't build last time (see the open thor-build issue): waiting for a kit update"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
   build:
@@ -72,13 +82,21 @@ jobs:
           path: kit
 
       - name: Get PokeDaisy ${{ needs.check.outputs.tag }}
+        id: clone
+        # Scheduled: a failure here doesn't fail the run (Report, below, files the issue instead).
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         run: |
           git clone --depth 1 --branch "${{ needs.check.outputs.tag }}" --recurse-submodules --shallow-submodules "$UPSTREAM" src
 
       - name: Apply the Thor patch
-        run: kit/scripts/apply_patch.sh src "$UPSTREAM"
+        id: patch
+        if: steps.clone.outcome == 'success'
+        # Scheduled: a failure here doesn't fail the run (Report, below, files the issue instead).
+        continue-on-error: ${{ github.event_name == 'schedule' }}
+        run: kit/scripts/apply_patch.sh src "$UPSTREAM" 2>&1 | tee "$RUNNER_TEMP/patch.log"; exit "${PIPESTATUS[0]}"
 
       - name: Install build tools
+        if: steps.patch.outcome == 'success'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q cmake ninja-build pkg-config python3 \
@@ -87,9 +105,11 @@ jobs:
             libpulse-dev libasound2-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libdecor-0-dev zlib1g-dev
 
       - uses: actions/setup-java@v4
+        if: steps.patch.outcome == 'success'
         with: { distribution: temurin, java-version: '17' }
       # Gradle itself, checked against its published SHA-256 (upstream's own wrapper jar is never run).
       - name: Gradle 8.14.3
+        if: steps.patch.outcome == 'success'
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSLO https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
@@ -97,12 +117,24 @@ jobs:
           unzip -q gradle-8.14.3-bin.zip
           echo "$RUNNER_TEMP/gradle-8.14.3/bin" >> "$GITHUB_PATH"
       - name: Build the AppImage
+        id: appimage
+        if: steps.patch.outcome == 'success'
+        # Scheduled: a failure here doesn't fail the run (Report, below, files the issue instead).
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         run: kit/scripts/build.sh src "${{ needs.check.outputs.version }}" dist
 
       - name: Start it on test cartridges
+        id: smoke
+        if: steps.appimage.outcome == 'success'
+        # Scheduled: a failure here doesn't fail the run (Report, below, files the issue instead).
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         run: kit/scripts/smoke_test.sh src dist/PokeDaisy-aarch64.AppImage
 
       - name: Publish
+        id: publish
+        if: steps.smoke.outcome == 'success'
+        # Scheduled: a failure here doesn't fail the run (Report, below, files the issue instead).
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -111,3 +143,57 @@ jobs:
           gh release create "$v" dist/PokeDaisy-aarch64.AppImage --repo "$GITHUB_REPOSITORY" \
             --title "PokeDaisy ${{ needs.check.outputs.tag }} for the AYN Thor" \
             --notes "PokeDaisy ${{ needs.check.outputs.tag }} (from gitlab.com/pokedaisy/pokedaisy) built for ArmadaOS on the AYN Thor, with dual screen in Game Mode, the live companion on the bottom screen, max clocks and Android save names. The AppImage updates itself from these releases when it starts (POKEDAISY_NO_UPDATE=1 to skip)."
+
+      # The run's outcome, here: an issue when it didn't get through, closed again once one does.
+      - name: Report
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PUBLISHED: ${{ steps.publish.outcome }}
+          CLONED: ${{ steps.clone.outcome }}
+          PATCHED: ${{ steps.patch.outcome }}
+          BUILT: ${{ steps.appimage.outcome }}
+          TESTED: ${{ steps.smoke.outcome }}
+        run: |
+          set -uo pipefail
+          R="$GITHUB_REPOSITORY"
+          gh label create thor-build --repo "$R" --color D93F0B --description "A PokeDaisy version the Thor build couldn't make yet" 2>/dev/null || true
+          open=$(gh issue list --repo "$R" --state open --label thor-build --json number --jq '.[].number')
+          if [ "$PUBLISHED" = "success" ]; then
+            for n in $open; do
+              gh issue close "$n" --repo "$R" --comment "Built and published as $V: $RUN" || true
+            done
+            exit 0
+          fi
+          if [ "$CLONED" != "success" ]; then # GitLab didn't answer: the next scheduled run simply tries again
+            echo "::warning::PokeDaisy $TAG couldn't be downloaded from GitLab this time"
+            exit 0
+          fi
+          if [ "$PATCHED" != "success" ]; then
+            why="The Thor changes don't fit PokeDaisy $TAG yet: upstream changed the same lines.
+          $(grep -E 'clash|error' "$RUNNER_TEMP/patch.log" 2>/dev/null | sed 's/^::error:://' | head -5)"
+          elif [ "$BUILT" != "success" ]; then
+            why="PokeDaisy $TAG with the Thor changes didn't build."
+          elif [ "$TESTED" != "success" ]; then
+            why="The AppImage built but didn't pass the start-up test on the test cartridges."
+          else
+            why="Publishing the release didn't work."
+          fi
+          body="$why
+
+          Nothing was published: the Thor keeps its last build and offers no update. Scheduled runs skip $V from now on;
+          the next change to the kit (patches/, scripts/, appimage/, .github/) makes a new version and tries again.
+
+          Run: $RUN"
+          title="Thor build needs an update for PokeDaisy $TAG ($V)"
+          if [ -n "$open" ]; then
+            n=$(echo "$open" | head -1)
+            gh issue edit "$n" --repo "$R" --title "$title" --body "$body" || true
+            gh issue comment "$n" --repo "$R" --body "Tried again: $RUN" || true
+          else
+            gh issue create --repo "$R" --label thor-build --title "$title" --body "$body" || true
+          fi
+          echo "::warning::$title (no release; the issue says why)"

@@ -73,10 +73,9 @@ export POCKET_ROM_DIRS="$dirs"
 export POCKET_CORE_DIR="$APP"
 [ "${POKEDAISY_WINDOWED:-0}" = 1 ] || export POCKET_FULLSCREEN="${POCKET_FULLSCREEN:-1}"
 
-# --- Dual screens (AYN Thor): DS top screen on the big display, touch screen on the small one ----
-[ -n "${POKEDAISY_DUAL:-}" ] && export POCKET_DUAL="$POKEDAISY_DUAL"
-export POCKET_DUAL_HINT=1   # says so on screen when only one display can be seen (Game Mode)
-if [ "${POKEDAISY_SWAP_SCREENS:-0}" = 1 ]; then export POCKET_TOP_DISPLAY=1 POCKET_BOTTOM_DISPLAY=0; fi
+# --- Two screens (AYN Thor): PokeDaisy's own (1.7.2-beta.2 on): the lower screen is found by itself, in Game Mode
+# through the panel ArmadaOS's gamescope lends. Its menu has SINGLE SCREEN and SWAP SCREENS. POKEDAISY_DUAL=0 / 1 forces.
+[ -n "${POKEDAISY_DUAL:-}" ] && export POCKET_DUAL_SCREEN="$POKEDAISY_DUAL"
 
 # --- SDL2: prefer the system one, fall back to the bundled copy ---------------------------
 export POKEDAISY_SDL_FALLBACK="$HERE/usr/lib/sdl-fallback" # the bottom-screen helper tries it if the system's can't

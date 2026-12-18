@@ -4,9 +4,9 @@ Automatic arm64 AppImage builds of [PokeDaisy](https://gitlab.com/pokedaisy/poke
 
 ## What's added
 
-- **Both screens, in Game Mode too.** GB / GBC / GBA: the game is on the top screen and the companion is live on the
-  bottom screen, worked by touch. DS: the top screen is on the top display and the touch screen is on the bottom one.
-  In Game Mode it reaches the bottom screen through ArmadaOS's `armada-run-bottom`.
+- **Both screens, in Game Mode too** (PokeDaisy's own two-screen support since 1.7.2-beta.2): GB / GBC / GBA with the
+  companion live on the lower screen, DS with the touch screen there; in Game Mode through the panel ArmadaOS's
+  gamescope lends. 3DS games use the same lower screen for the touch screen and the 3DS companion (this kit's).
 - **Max clocks** while a game runs (`./PokeDaisy-aarch64.AppImage --setup-clocks` once, to allow it without a password).
 - **3DS games** (Pokémon X / Y, Omega Ruby / Alpha Sapphire, Sun / Moon, Ultra Sun / Ultra Moon): Azahar's libretro core,
   built from PokeDaisy's own Azahar with the console-key blob off, so only **decrypted** `.3ds` / `.cci` / `.cxi` play.
@@ -33,8 +33,10 @@ included; set `CHANNEL: stable` for releases only), it:
 4. starts the AppImage on a GBA and a DS test cartridge (`scripts/smoke_test.sh`),
 5. publishes it as a release here.
 
-If the patch no longer fits a new PokeDaisy version, or the test fails, nothing is published, and the Thor keeps
-the last good build. The run shows which file the patch doesn't fit.
+If the patch no longer fits a new PokeDaisy version, or the build or test fails, nothing is published and the Thor
+keeps the last good build. A scheduled run doesn't fail for that: it opens a `thor-build` issue saying why (GitHub
+emails it), stays green with a warning, and skips that version until the kit changes. The issue closes itself when a
+build gets through.
 
 Run it by hand: Actions → *Build PokeDaisy for the AYN Thor* → *Run workflow* (optionally with a tag).
 
