@@ -92,13 +92,15 @@ az=$(find "$WORK/azahar" -name 'azahar_libretro.so' 2>/dev/null | head -1)
 [ -n "$az" ] && cp "$az" "$APP/usr/lib/pokedaisy/azahar_libretro.so"
 cp -L "$SDL_PREFIX/lib/libSDL2-2.0.so.0" "$APP/usr/lib/sdl-fallback/"
 strip "$APP"/usr/lib/pokedaisy/*.so "$APP"/usr/lib/pokedaisy/pokedaisy-linux "$APP"/usr/lib/sdl-fallback/* 2>/dev/null || true
-# The Android app's own 3DS companion (companion3ds/, a Java process): optional, the AppImage builds without it.
+# The Android app's own 3DS companion (companion3ds/, a Java process), checked under a finger.
 if [ -f "$APP/usr/lib/pokedaisy/azahar_libretro.so" ] && command -v jlink >/dev/null && [ "${PD_NO_COMPANION:-0}" != 1 ]; then
   echo "== 3DS companion"
   if bash "$KIT/scripts/build_companion.sh" "$SRC" "$WORK/companion3ds"; then
     cp -r "$WORK/companion3ds" "$APP/usr/lib/pokedaisy/companion3ds"
   else
-    echo "::warning::the 3DS companion didn't build: this AppImage ships without it"
+    # Never shipped without it, or with one that fails: the Thor keeps its last good build (build.yml's issue says so).
+    echo "::error::the 3DS companion didn't build or failed its check"
+    exit 1
   fi
 fi
 ls "$APP/usr/lib/pokedaisy"

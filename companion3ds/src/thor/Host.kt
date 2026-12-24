@@ -1342,19 +1342,20 @@ fun taps(dir: File, ownThread: Boolean): Int {
         step("$name: shown") { session.preview(snap); run(800) }
         shot("$name-0")
         // Along the tab bar, the gear at its end.
-        for (x in listOf(80f, 240f, 400f, 560f, 720f, 880f, 1040f, 1190f)) for (y in listOf(900f, 1040f)) step("$name: tab bar at $x,$y") { tap(x, y) }
+        for (x in listOf(80f, 240f, 400f, 560f, 720f, 880f, 1040f, 1190f)) for (y in listOf(880f)) step("$name: tab bar at $x,$y") { tap(x, y) }
         shot("$name-gear")
         val t0 = System.nanoTime()
         step("$name: five redraws") { for (i in 1..5) stage.pixels() }
         println("$name: a picture of this page takes ${(System.nanoTime() - t0) / 5_000_000} ms")
-        for (page in 0..9) {
-            for (row in 0..6) {
-                step("$name: settings page $page row $row") { tap(500f, 170f + row * 110f) }
-                if (row == 3) shot("$name-$page-$row")
-                // Back to SETTINGS' list, wherever that led.
-                step("$name: gear again") { tap(1190f, 1040f); tap(1190f, 1040f) }
+        if (name == "game") for (page in 0..15) {
+            for (row in 0..4) {
+                step("$name: settings page $page row $row") { tap(640f, 170f + row * 130f) }
+                if (row == 2) shot("$name-${'a' + page}-$row")
+                // Back to SETTINGS' list, wherever that led (a pop-up is closed by the first).
+                step("$name: gear again") { tap(1170f, 880f); tap(1170f, 880f) }
             }
-            step("$name: scrolled") { drag(600f, 760f, 260f) }
+            step("$name: scrolled") { drag(640f, 740f, 180f) }
+            shot("$name-${'a' + page}-scrolled")
         }
         shot("$name-end")
     }
