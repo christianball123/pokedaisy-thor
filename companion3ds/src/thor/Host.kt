@@ -1292,7 +1292,11 @@ class Heart(private val loop: Thread, private val limitMs: Long, private val say
                 Thread.sleep(500)
                 val still = System.currentTimeMillis() - at
                 if (still < 3000) { told = false; continue }
-                if (!told) { told = true; say("the companion stands still: " + loop.stackTrace.take(40).joinToString("\n    at ")) }
+                if (!told) {
+                    told = true
+                    // Where it is, three times: what stays the same is what it's in.
+                    for (i in 1..3) { say("the companion stands still: " + loop.stackTrace.take(110).joinToString("\n    at ")); Thread.sleep(150) }
+                }
                 if (still > limitMs) end()
             }
         }, "heart").apply { isDaemon = true }.start()
@@ -1335,6 +1339,7 @@ fun taps(dir: File, ownThread: Boolean): Int {
         stage.pointer(2, x, to); run(500)
     }
     fun shot(name: String) = step("picture $name") {
+        println("picture $name")
         File(dir, "tap-$name.png").writeBytes(stage.draw().encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!.bytes)
     }
     val party = render.snapshot().copy(game = com.pokedaisy.app.companion.data.GameKind.POKEMON_X)
@@ -1349,8 +1354,9 @@ fun taps(dir: File, ownThread: Boolean): Int {
         println("$name: a picture of this page takes ${(System.nanoTime() - t0) / 5_000_000} ms")
         if (name == "game") for (page in 0..15) {
             for (row in 0..4) {
+                shot("$name-${'a' + page}-$row-before")
                 step("$name: settings page $page row $row") { tap(640f, 170f + row * 130f) }
-                if (row == 2) shot("$name-${'a' + page}-$row")
+                shot("$name-${'a' + page}-$row")
                 // Back to SETTINGS' list, wherever that led (a pop-up is closed by the first).
                 step("$name: gear again") { tap(1170f, 880f); tap(1170f, 880f) }
             }
