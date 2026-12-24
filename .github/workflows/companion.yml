@@ -3,6 +3,8 @@
 name: companion
 on:
   workflow_dispatch:
+    inputs:
+      how: { description: "'old new' also taps with the threads as they were", default: 'new' }
 permissions:
   contents: write
 jobs:
@@ -26,6 +28,16 @@ jobs:
           echo "$RUNNER_TEMP/gradle-8.14.3/bin" >> "$GITHUB_PATH"
       - name: Build
         run: SHOTS=1 bash kit/scripts/build_companion.sh src out
+      # The Java the AppImage ships, its flags (linux/n3ds_host.c): every tab and SETTINGS row under a finger.
+      - name: Taps
+        run: |
+          out="$PWD/out"; mkdir -p "$out/shots" scratch; s="$PWD/scratch"
+          cd "$out/assets"
+          for how in ${{ inputs.how || 'new' }}; do
+            timeout 900 "$out/jre/bin/java" -Xmx1536m -XX:+UseSerialGC -Djava.awt.headless=true "-Dscratch=$s" -cp "$out/lib/*" \
+              thor.HostKt --taps "$out/shots" $how || code=$?
+          done
+          exit ${code:-0}
       - name: Pictures to ci-shots
         if: always()
         run: |
