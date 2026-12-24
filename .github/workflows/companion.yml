@@ -26,6 +26,20 @@ jobs:
           echo "$RUNNER_TEMP/gradle-8.14.3/bin" >> "$GITHUB_PATH"
       - name: Build
         run: SHOTS=1 bash kit/scripts/build_companion.sh src out
+      # What only happens now and then: the same taps, four at a time, without the pictures' pauses.
+      - name: Taps again
+        run: |
+          out="$PWD/out"; cd "$out/assets"
+          for round in 1 2 3; do
+            for n in 1 2 3 4; do
+              S="$(mktemp -d)"
+              timeout 1200 "$out/jre/bin/java" -Xmx1536m -XX:+UseSerialGC -Djava.awt.headless=true "-Dscratch=$S" -Dpictures=no \
+                -cp "$out/lib/*" thor.HostKt --taps "$S/shots" > "$RUNNER_TEMP/taps-$round-$n.log" 2>&1 &
+            done
+            wait
+          done
+          cd "$RUNNER_TEMP"; grep -H "taps:\|^FAIL" taps-*.log | cut -c1-200
+          bad=$(grep -l FAIL taps-*.log | head -2); [ -z "$bad" ] || { cat $bad; exit 1; }
       - name: Pictures to ci-shots
         if: always()
         run: |

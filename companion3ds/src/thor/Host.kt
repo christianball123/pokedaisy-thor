@@ -1336,10 +1336,10 @@ fun taps(dir: File, ownThread: Boolean): Int {
     fun drag(x: Float, from: Float, to: Float) {
         stage.pointer(0, x, from)
         for (i in 1..12) { stage.pointer(1, x, from + (to - from) * i / 12); run(16) }
-        stage.pointer(2, x, to); run(500)
+        run(60); stage.pointer(2, x, to); run(120)
     }
-    fun shot(name: String) = step("picture $name") {
-        println("picture $name")
+    val pictures = System.getProperty("pictures") != "no"
+    fun shot(name: String) = if (!pictures) Unit else step("picture $name") {
         File(dir, "tap-$name.png").writeBytes(stage.draw().encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!.bytes)
     }
     val party = render.snapshot().copy(game = com.pokedaisy.app.companion.data.GameKind.POKEMON_X)
@@ -1352,16 +1352,12 @@ fun taps(dir: File, ownThread: Boolean): Int {
         val t0 = System.nanoTime()
         step("$name: five redraws") { for (i in 1..5) stage.pixels() }
         println("$name: a picture of this page takes ${(System.nanoTime() - t0) / 5_000_000} ms")
-        if (name == "game") for (page in 0..15) {
-            for (row in 0..4) {
-                shot("$name-${'a' + page}-$row-before")
-                step("$name: settings page $page row $row") { tap(640f, 170f + row * 130f) }
-                shot("$name-${'a' + page}-$row")
-                // Back to SETTINGS' list, wherever that led (a pop-up is closed by the first).
-                step("$name: gear again") { tap(1170f, 880f); tap(1170f, 880f) }
-            }
-            step("$name: scrolled") { drag(640f, 740f, 180f) }
-            shot("$name-${'a' + page}-scrolled")
+        // The gear on SETTINGS goes to the list's top (and closes what a row opened): each row from there, scrolled down to.
+        if (name == "game") for (page in 0..13) for (row in 0..4) {
+            step("$name: gear before page $page row $row") { tap(1170f, 880f); tap(1170f, 880f); for (i in 1..page) drag(640f, 740f, 180f) }
+            if (row == 0) shot("$name-${'a' + page}")
+            step("$name: settings page $page row $row") { tap(640f, 170f + row * 130f); run(200) }
+            shot("$name-${'a' + page}-$row")
         }
         shot("$name-end")
     }
