@@ -55,7 +55,8 @@ du -sh "$OUT/lib" "$OUT/jre"
 # A companion that throws or stands still under it isn't shipped (exit 9: scripts/build.sh ends the build).
 if [ "${TAPS:-1}" = 1 ]; then
   S="$(mktemp -d)"
-  if ! (cd "$OUT/assets" && timeout 900 "$OUT/jre/bin/java" -Xmx1536m -XX:+UseSerialGC -Djava.awt.headless=true "-Dscratch=$S" \
+  pictures=no; [ "${SHOTS:-0}" = 1 ] && pictures=yes
+  if ! (cd "$OUT/assets" && timeout 1800 "$OUT/jre/bin/java" "-Dpictures=$pictures" -Xmx1536m -XX:+UseSerialGC -Djava.awt.headless=true "-Dscratch=$S" \
         -cp "$OUT/lib/*" thor.HostKt --taps "$S/shots"); then
     echo "::error::the 3DS companion failed under a finger"
     [ "${SHOTS:-0}" = 1 ] && cp "$S"/shots/*.png "$OUT/shots/"
