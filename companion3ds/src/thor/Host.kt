@@ -1273,7 +1273,8 @@ class Stage(val session: Session, prefs: com.pokedaisy.app.Prefs, rom: File, tit
 
     val invalid get() = scene.hasInvalidations()
     fun pointer(action: Int, x: Float, y: Float) = scene.sendPointerEvent(
-        when (action) { 0 -> PointerEventType.Press; 1 -> PointerEventType.Move; else -> PointerEventType.Release }, Offset(x, y))
+        when (action) { 0 -> PointerEventType.Press; 1 -> PointerEventType.Move; else -> PointerEventType.Release }, Offset(x, y),
+        type = androidx.compose.ui.input.pointer.PointerType.Touch) // a finger: a mouse's drag doesn't scroll a list
     fun draw(): org.jetbrains.skia.Image = scene.render(System.nanoTime() - start)
     fun pixels(): ByteArray { draw().readPixels(bitmap, 0, 0); return bitmap.readPixels() ?: ByteArray(0) }
     /** A page that failed takes its scene with it: a new one, on the companion's first page. */
@@ -1358,8 +1359,18 @@ fun taps(dir: File): Int {
         val t0 = System.nanoTime()
         step("$name: five redraws") { for (i in 1..5) Main.ui { stage.pixels() } }
         println("$name: a picture of this page takes ${(System.nanoTime() - t0) / 5_000_000} ms")
+        if (name == "game") step("a swipe scrolls") {
+            tap(1170f, 880f); run(300)
+            val before = Main.ui { stage.pixels() }.copyOf()
+            for (i in 1..4) drag(640f, 740f, 180f)
+            run(600)
+            val after = Main.ui { stage.pixels() }
+            val changed = (0 until after.size step 4).count { before[it] != after[it] || before[it + 1] != after[it + 1] }
+            println("a swipe changed $changed of ${after.size / 4} pixels")
+            check(changed > 60000) { "SETTINGS' list didn't move under a finger" }
+        }
         // The gear on SETTINGS goes to the list's top (and closes what a row opened): each row from there, scrolled down to.
-        if (name == "game") for (page in 0..13) for (row in 0..4) {
+        if (name == "game") for (page in 0..11) for (row in 0..4) {
             step("$name: gear before page $page row $row") { tap(1170f, 880f); tap(1170f, 880f); for (i in 1..page) drag(640f, 740f, 180f) }
             if (row == 0) shot("$name-${'a' + page}")
             step("$name: settings page $page row $row") { tap(640f, 170f + row * 130f); run(200) }
