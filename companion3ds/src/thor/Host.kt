@@ -949,13 +949,15 @@ object Main {
     val queue = ConcurrentLinkedQueue<() -> Unit>()
     fun post(f: () -> Unit) { queue += f }
 
-    /** The screens' own coroutines (their timers, animations, effects) on the render loop's thread, as on Android's UI
-     * thread. ImageComposeScene's default runs them on whatever thread a timer ends on, beside the drawing. */
-    private val tasks = ConcurrentLinkedQueue<Runnable>()
-    val dispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
-        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) { tasks += block }
+    /** Java's UI thread (AWT's), as Android's: the screens are made, touched and drawn there, and their own coroutines run
+     * there (Dispatchers.Main). Compose sends its state's changes from that thread too: drawn from any other, two of them
+     * waited for each other's locks and the bottom screen stood still (SETTINGS, 1.7.2 beta 2). */
+    fun <T> ui(f: () -> T): T {
+        if (java.awt.EventQueue.isDispatchThread()) return f()
+        var out: Result<T>? = null
+        java.awt.EventQueue.invokeAndWait { out = runCatching(f) }
+        return out!!.getOrThrow()
     }
-    fun runTasks() { var n = tasks.size; while (n-- > 0) (tasks.poll() ?: break).run() }
 }
 
 class ThorItemUse(private val session: Session, private val prefs: com.pokedaisy.app.Prefs) : com.pokedaisy.app.companion.ItemUse {
@@ -1242,8 +1244,7 @@ fun shots(dir: File) {
 }
 
 /** The bottom screen of one game: the app's DsTouchPane with its CompanionScreen, drawn and touched. */
-class Stage(val session: Session, prefs: com.pokedaisy.app.Prefs, rom: File, titleId: Long, val w: Int, val h: Int, statePath: String?,
-            private val ownThread: Boolean = true) {
+class Stage(val session: Session, prefs: com.pokedaisy.app.Prefs, rom: File, titleId: Long, val w: Int, val h: Int, statePath: String?) {
     val trackers = Trackers(prefs, session, titleId, File(System.getProperty("scratch")))
     private val settings = ThorSettings(prefs, rom, session, trackers)
     private val battleInput = ThorBattleInput(session)
@@ -1265,7 +1266,7 @@ class Stage(val session: Session, prefs: com.pokedaisy.app.Prefs, rom: File, tit
             screen = { m -> Box(m.fillMaxSize().background(Color.Black).onGloballyPositioned { gameRect = it.boundsInRoot() }) },
         )
     }
-    private fun open() = if (ownThread) ImageComposeScene(w, h, density, Main.dispatcher, content) else ImageComposeScene(w, h, density, content = content)
+    private fun open() = ImageComposeScene(w, h, density, kotlinx.coroutines.Dispatchers.Main, content)
     private var scene = open()
     private val bitmap = Bitmap().apply { allocPixels(ImageInfo(w, h, ColorType.BGRA_8888, ColorAlphaType.OPAQUE)) }
     private val start = System.nanoTime()
@@ -1282,7 +1283,7 @@ class Stage(val session: Session, prefs: com.pokedaisy.app.Prefs, rom: File, tit
 
 /** The render loop's heartbeat: a loop that stands still is written to the log with where it stands, and ended after ten
  * seconds, for the frontend to start the companion again (n3ds_host.c). */
-class Heart(private val loop: Thread, private val limitMs: Long, private val say: (String) -> Unit, private val end: () -> Unit) {
+class Heart(private val limitMs: Long, private val say: (String) -> Unit, private val end: () -> Unit) {
     @Volatile private var at = System.currentTimeMillis()
     fun beat() { at = System.currentTimeMillis() }
     init {
@@ -1294,8 +1295,12 @@ class Heart(private val loop: Thread, private val limitMs: Long, private val say
                 if (still < 3000) { told = false; continue }
                 if (!told) {
                     told = true
-                    // Where it is, three times: what stays the same is what it's in.
-                    for (i in 1..3) { say("the companion stands still: " + loop.stackTrace.take(110).joinToString("\n    at ")); Thread.sleep(150) }
+                    // Every thread in the screens' code, three times: what stays the same is what it's in.
+                    for (i in 1..3) {
+                        for ((t, at) in Thread.getAllStackTraces()) if (t !== Thread.currentThread() && at.any { "compose" in it.className || "pokedaisy" in it.className || it.className.startsWith("thor.") })
+                            say("the companion stands still: ${t.name} ${t.state}: " + at.take(90).joinToString("\n    at "))
+                        Thread.sleep(150)
+                    }
                 }
                 if (still > limitMs) end()
             }
@@ -1307,7 +1312,7 @@ fun trace(e: Throwable): String = java.io.StringWriter().also { e.printStackTrac
 
 /** CI's check (no game, no frontend), on the Java the AppImage ships and with its flags: every tab of the companion opened by
  * a finger, SETTINGS scrolled and each of its rows tapped. Anything thrown or standing still fails it. */
-fun taps(dir: File, ownThread: Boolean): Int {
+fun taps(dir: File): Int {
     render.installPreviewHosts()
     dir.mkdirs()
     Link.quit = true // no frontend: every read answers nothing at once
@@ -1316,31 +1321,32 @@ fun taps(dir: File, ownThread: Boolean): Int {
     prefs.dsBottomCompanion = true
     val rom = File("Test game.3ds")
     val session = Session(rom, N3dsCart.POKEMON_X_USA, File(System.getProperty("scratch")))
-    val stage = Stage(session, prefs, rom, N3dsCart.POKEMON_X_USA, 1240, 1080, File(dir, "x.state").path, ownThread)
+    val stage = Main.ui { Stage(session, prefs, rom, N3dsCart.POKEMON_X_USA, 1240, 1080, File(dir, "x.state").path) }
     var doing = "start"
-    val heart = Heart(Thread.currentThread(), 30000L, { println("FAIL ($doing): $it") }, { println("FAIL: stood still at $doing"); Runtime.getRuntime().halt(4) })
+    val heart = Heart(30000L, { println("FAIL ($doing): $it") }, { println("FAIL: stood still at $doing"); Runtime.getRuntime().halt(4) })
     fun step(what: String, body: () -> Unit) {
         doing = what
         try { body() } catch (e: Throwable) {
             bad++
             println("FAIL ($what): " + trace(e))
-            stage.reopen()
+            Main.ui { stage.reopen() }
         }
         heart.beat()
     }
     fun run(ms: Long) {
         val until = System.currentTimeMillis() + ms
-        do { Main.runTasks(); while (true) (Main.queue.poll() ?: break)(); if (stage.invalid) stage.pixels(); Thread.sleep(16) } while (System.currentTimeMillis() < until)
+        do { Main.ui { while (true) (Main.queue.poll() ?: break)(); if (stage.invalid) stage.pixels() }; heart.beat(); Thread.sleep(16) } while (System.currentTimeMillis() < until)
     }
-    fun tap(x: Float, y: Float) { stage.pointer(0, x, y); run(60); stage.pointer(2, x, y); run(350) }
+    fun touch(action: Int, x: Float, y: Float) = Main.ui { stage.pointer(action, x, y) }
+    fun tap(x: Float, y: Float) { touch(0, x, y); run(60); touch(2, x, y); run(350) }
     fun drag(x: Float, from: Float, to: Float) {
-        stage.pointer(0, x, from)
-        for (i in 1..12) { stage.pointer(1, x, from + (to - from) * i / 12); run(16) }
-        run(60); stage.pointer(2, x, to); run(120)
+        touch(0, x, from)
+        for (i in 1..12) { touch(1, x, from + (to - from) * i / 12); run(16) }
+        run(60); touch(2, x, to); run(120)
     }
     val pictures = System.getProperty("pictures") != "no"
     fun shot(name: String) = if (!pictures) Unit else step("picture $name") {
-        File(dir, "tap-$name.png").writeBytes(stage.draw().encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!.bytes)
+        File(dir, "tap-$name.png").writeBytes(Main.ui { stage.draw() }.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!.bytes)
     }
     val party = render.snapshot().copy(game = com.pokedaisy.app.companion.data.GameKind.POKEMON_X)
     for ((name, snap) in listOf("empty" to session.snapshot, "game" to party)) {
@@ -1350,7 +1356,7 @@ fun taps(dir: File, ownThread: Boolean): Int {
         for (x in listOf(80f, 240f, 400f, 560f, 720f, 880f, 1040f, 1190f)) for (y in listOf(880f)) step("$name: tab bar at $x,$y") { tap(x, y) }
         shot("$name-gear")
         val t0 = System.nanoTime()
-        step("$name: five redraws") { for (i in 1..5) stage.pixels() }
+        step("$name: five redraws") { for (i in 1..5) Main.ui { stage.pixels() } }
         println("$name: a picture of this page takes ${(System.nanoTime() - t0) / 5_000_000} ms")
         // The gear on SETTINGS goes to the list's top (and closes what a row opened): each row from there, scrolled down to.
         if (name == "game") for (page in 0..13) for (row in 0..4) {
@@ -1367,7 +1373,7 @@ fun taps(dir: File, ownThread: Boolean): Int {
 
 fun main(args: Array<String>) {
     if (args.firstOrNull() == "--shots") { shots(File(args.getOrElse(1) { "shots" })); System.exit(0) }
-    if (args.firstOrNull() == "--taps") System.exit(if (taps(File(args.getOrElse(1) { "shots" }), args.getOrNull(2) != "old") == 0) 0 else 3)
+    if (args.firstOrNull() == "--taps") System.exit(if (taps(File(args.getOrElse(1) { "shots" })) == 0) 0 else 3)
     // args: the cart, its title id (hex), the shared file for the pictures, the bottom screen's width and height
     val rom = File(args[0])
     val titleId = java.lang.Long.parseUnsignedLong(args[1], 16)
@@ -1384,20 +1390,19 @@ fun main(args: Array<String>) {
     session.wantsWild = { prefs.wildEncounters > 0 }
     session.wantsRefill = { prefs.repelRefill }
     Link.onX = { session.xPressedAt = System.currentTimeMillis() }
-    val stage = Stage(session, prefs, rom, titleId, w, h, System.getenv("POKEDAISY_STATE")?.takeIf { it.isNotEmpty() })
+    val stage = Main.ui { Stage(session, prefs, rom, titleId, w, h, System.getenv("POKEDAISY_STATE")?.takeIf { it.isNotEmpty() }) }
     session.observe = { v -> Main.post { stage.trackers.observe(v) } }
     Link.onStateLoaded = { session.stateLoaded(); Main.post { stage.trackers.stateLoaded() } }
     session.start()
     val frames = Frames(args[2], w, h)
-    val heart = Heart(Thread.currentThread(), 10000L, { Link.log(it) }, { Link.log("started again"); Runtime.getRuntime().halt(4) })
+    val heart = Heart(10000L, { Link.log(it) }, { Link.log("started again"); Runtime.getRuntime().halt(4) })
     var lastShowGame: Boolean? = null
     var failed = 0
     while (!Link.quit) {
         heart.beat()
-        try {
+        try { Main.ui {
             var input = false
             while (true) { val f = Main.queue.poll() ?: break; runCatching(f).onFailure { Link.log("a job failed: ${trace(it)}") }; input = true }
-            Main.runTasks()
             while (true) {
                 val (action, x, y) = Link.pointers.poll() ?: break
                 stage.pointer(action, x, y)
@@ -1409,15 +1414,14 @@ fun main(args: Array<String>) {
                 lastShowGame = showGame
                 Link.frame()
             }
-        } catch (e: Throwable) { // a page that fails doesn't take the bottom screen with it
+        } } catch (e: Throwable) { // a page that fails doesn't take the bottom screen with it
             Link.log("a page failed: ${trace(e)}")
             if (++failed > 20) Runtime.getRuntime().halt(5)
             Link.pointers.clear()
-            stage.reopen()
+            runCatching { Main.ui { stage.reopen() } }.onFailure { Runtime.getRuntime().halt(5) }
             lastShowGame = null
         }
         Thread.sleep(if (stage.showCompanion) 33L else 50L)
     }
-    stage.close()
     System.exit(0)
 }
