@@ -50,3 +50,18 @@ fi
 jlink --add-modules java.base,java.desktop,java.logging,java.management,java.naming,java.net.http,java.prefs,java.sql,java.xml,jdk.unsupported,jdk.crypto.ec,jdk.zipfs \
   --strip-debug --no-man-pages --no-header-files --compress=2 --output "$OUT/jre"
 du -sh "$OUT/lib" "$OUT/jre"
+
+# The finger check, on this very Java with the flags it's started with (linux/n3ds_host.c): every tab and SETTINGS row.
+# A companion that throws or stands still under it isn't shipped (exit 9: scripts/build.sh ends the build).
+if [ "${TAPS:-1}" = 1 ]; then
+  S="$(mktemp -d)"
+  pictures=no; [ "${SHOTS:-0}" = 1 ] && pictures=yes
+  if ! (cd "$OUT/assets" && timeout 1800 "$OUT/jre/bin/java" "-Dpictures=$pictures" -Xmx1536m -XX:+UseSerialGC -Djava.awt.headless=true "-Dscratch=$S" \
+        -cp "$OUT/lib/*" thor.HostKt --taps "$S/shots"); then
+    echo "::error::the 3DS companion failed under a finger"
+    [ "${SHOTS:-0}" = 1 ] && cp "$S"/shots/*.png "$OUT/shots/"
+    exit 9
+  fi
+  [ "${SHOTS:-0}" = 1 ] && cp "$S"/shots/*.png "$OUT/shots/"
+  rm -rf "$S"
+fi
