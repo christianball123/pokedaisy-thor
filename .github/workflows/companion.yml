@@ -1,54 +1,19 @@
-# The 3DS companion host alone, quickly: built from the PokeDaisy version in patches/BASE and its pictures pushed to the
-# ci-shots branch, to check it before the AppImage build takes it.
 name: companion
 on:
   workflow_dispatch:
-permissions:
-  contents: write
+permissions: { contents: write }
 jobs:
-  companion:
+  try:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-        with: { path: kit }
-      - name: PokeDaisy source
+      - run: |
+          sudo apt-get update -q; sudo apt-get install -y -q xvfb x11-apps imagemagick xdotool libgl1-mesa-dri libgl1 libegl1 libfontconfig1 libsdl2-2.0-0
+          gh release download v1.7.2.4-thor.222858f -p '*.AppImage' -R "$GITHUB_REPOSITORY"
+          chmod +x *.AppImage
+          bash scripts/companion_test.sh ./PokeDaisy-aarch64.AppImage "$PWD/shots"
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - if: always()
         run: |
-          git clone --depth 1 -b "$(cat kit/patches/BASE)" https://gitlab.com/pokedaisy/pokedaisy.git src
-      - uses: actions/setup-java@v5
-        with: { distribution: temurin, java-version: '17' }
-      # Gradle itself, checked against its published SHA-256 (upstream's own wrapper jar is never run).
-      - name: Gradle 8.14.3
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSLO https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
-          echo "$(curl -fsSL https://services.gradle.org/distributions/gradle-8.14.3-bin.zip.sha256)  gradle-8.14.3-bin.zip" | sha256sum -c -
-          unzip -q gradle-8.14.3-bin.zip
-          echo "$RUNNER_TEMP/gradle-8.14.3/bin" >> "$GITHUB_PATH"
-      - name: Build
-        run: SHOTS=1 bash kit/scripts/build_companion.sh src out
-      # What only happens now and then: the same taps, four at a time, without the pictures' pauses.
-      - name: Taps again
-        run: |
-          out="$PWD/out"; cd "$out/assets"
-          for round in 1 2 3; do
-            for n in 1 2 3 4; do
-              S="$(mktemp -d)"
-              timeout 1200 "$out/jre/bin/java" -Xmx1536m -XX:+UseSerialGC -Djava.awt.headless=true "-Dscratch=$S" -Dpictures=no \
-                -cp "$out/lib/*" thor.HostKt --taps "$S/shots" > "$RUNNER_TEMP/taps-$round-$n.log" 2>&1 &
-            done
-            wait
-          done
-          cd "$RUNNER_TEMP"; grep -H "taps:\|^FAIL" taps-*.log | cut -c1-200
-          bad=$(grep -l FAIL taps-*.log | head -2); [ -z "$bad" ] || { cat $bad; exit 1; }
-      - name: Pictures to ci-shots
-        if: always()
-        run: |
-          [ -d out/shots ] || exit 0
-          cd kit
-          git config user.name ci; git config user.email ci@users.noreply.github.com
-          git checkout --orphan ci-shots
-          git rm -rfq .
-          cp ../out/shots/*.png .
-          git add *.png
-          git commit -qm "companion shots $GITHUB_RUN_ID"
-          git push -f origin ci-shots
+          cd shots && git init -q -b ci-e2e && git add -A && git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm e2e
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" ci-e2e
