@@ -137,8 +137,13 @@ jobs:
         run: |
           kit/scripts/smoke_test.sh src dist/PokeDaisy-aarch64.AppImage
           # The 3DS companion on the lower screen, for real: shown, tapped, asleep, ended, and a lower screen that's late.
-          sudo apt-get install -y -q xvfb x11-apps imagemagick xdotool libgl1-mesa-dri libgl1 libsdl2-2.0-0 >/dev/null
-          kit/scripts/companion_test.sh dist/PokeDaisy-aarch64.AppImage
+          sudo apt-get install -y -q xvfb x11-apps imagemagick xdotool libgl1-mesa-dri libgl1 libegl1 libfontconfig1 libsdl2-2.0-0 >/dev/null
+          bash kit/scripts/companion_test.sh dist/PokeDaisy-aarch64.AppImage "$PWD/shots"
+
+      # What failed its tests isn't published, but kept a few days to look into.
+      - if: always() && steps.smoke.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with: { name: failed-build, retention-days: 3, path: "dist/*.AppImage\nshots" }
 
       - name: Publish
         id: publish
