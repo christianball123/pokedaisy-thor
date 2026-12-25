@@ -105,8 +105,14 @@ jobs:
             libpulse-dev libasound2-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libdecor-0-dev zlib1g-dev
 
       - uses: actions/setup-java@v5
+        id: java
+        continue-on-error: true
         if: steps.patch.outcome == 'success'
         with: { distribution: temurin, java-version: '17' }
+      # Temurin's site was offline once: the same Java from Azul then.
+      - uses: actions/setup-java@v5
+        if: steps.patch.outcome == 'success' && steps.java.outcome == 'failure'
+        with: { distribution: zulu, java-version: '17' }
       # Gradle itself, checked against its published SHA-256 (upstream's own wrapper jar is never run).
       - name: Gradle 8.14.3
         if: steps.patch.outcome == 'success'

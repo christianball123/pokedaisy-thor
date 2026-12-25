@@ -15,7 +15,13 @@ jobs:
         run: |
           git clone --depth 1 -b "$(cat kit/patches/BASE)" https://gitlab.com/pokedaisy/pokedaisy.git src
       - uses: actions/setup-java@v5
+        id: java
+        continue-on-error: true
         with: { distribution: temurin, java-version: '17' }
+      # Temurin's site was offline once: the same Java from Azul then.
+      - uses: actions/setup-java@v5
+        if: steps.java.outcome == 'failure'
+        with: { distribution: zulu, java-version: '17' }
       # Gradle itself, checked against its published SHA-256 (upstream's own wrapper jar is never run).
       - name: Gradle 8.14.3
         run: |
