@@ -39,7 +39,7 @@ sleep 2
 env ARMADA_BOTTOM_GAMESCOPE_PID=1 DISPLAY=:98 sleep 3000 & S=$!
 trap 'kill $X1 $X2 $S 2>/dev/null' EXIT
 start() { # NAME: a fresh start
-  name=$1; rm -rf data
+  name=$1; rm -rf data companion3ds   # (the companion keeps its choices beside the data)
   XDG_RUNTIME_DIR="$T/run" POCKET_RUN_BOTTOM="$T/runner" DISPLAY=:97 SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy \
     LIBGL_ALWAYS_SOFTWARE=1 POKEDAISY_NO_UPDATE=1 POKEDAISY_MAX_CLOCKS=0 POKEDAISY_DATA="$T/data" \
     "$APP/AppRun" "$T/game.cxi" > "$name.log" 2>&1 & P=$!
