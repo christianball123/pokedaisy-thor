@@ -39,7 +39,7 @@ sleep 2
 env ARMADA_BOTTOM_GAMESCOPE_PID=1 DISPLAY=:98 sleep 3000 & S=$!
 trap 'kill $X1 $X2 $S 2>/dev/null' EXIT
 start() { # NAME: a fresh start
-  name=$1; rm -rf data
+  name=$1; rm -rf data companion3ds   # (the companion keeps its choices beside the data)
   XDG_RUNTIME_DIR="$T/run" POCKET_RUN_BOTTOM="$T/runner" DISPLAY=:97 SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy \
     LIBGL_ALWAYS_SOFTWARE=1 POKEDAISY_NO_UPDATE=1 POKEDAISY_MAX_CLOCKS=0 POKEDAISY_DATA="$T/data" \
     "$APP/AppRun" "$T/game.cxi" > "$name.log" 2>&1 & P=$!
@@ -49,15 +49,20 @@ light() { # X Y W H: how light that part of the lower screen is, 0-100
   DISPLAY=:98 xwd -root -silent 2>/dev/null | convert xwd:- "$T/now.png" 2>/dev/null
   convert "$T/now.png" -crop "$3x$4+$1+$2" +repage -colorspace Gray -format '%[fx:int(100*mean)]' info: 2>/dev/null || echo 0
 }
-wait_light() { # WHAT SECONDS X Y W H MIN
-  local l=0
-  for ((i = 0; i < $2; i++)); do l=$(light $3 $4 $5 $6); [ "${l:-0}" -ge "$7" ] && break; sleep 1; done
+wait_for() { # WHAT SECONDS MIN_TOP MAX_TOP: the switch button lit, and the page above it as light as said
+  local l=0 t=0 good=0
+  for ((i = 0; i < $2; i++)); do
+    l=$(light 520 975 200 60); t=$(light 40 40 1160 700); m=$(light 0 1060 400 15)
+    # (the strip beside the button is black with the companion's program, and with nothing else PokeDaisy shows there)
+    [ "${l:-0}" -ge 60 ] && [ "${m:-9}" -le 2 ] && [ "${t:-0}" -ge "$3" ] && [ "${t:-0}" -le "$4" ] && { good=1; break; }
+    sleep 1
+  done
   [ -n "$OUT" ] && { cp now.png "$OUT/e2e-$name-${1// /-}.png"; DISPLAY=:97 xwd -root -silent | convert xwd:- "$OUT/e2e-$name-${1// /-}-top.png"; }
-  if [ "${l:-0}" -ge "$7" ]; then echo "ok: 3DS companion, $name: $1 (after $i s)"; else
-    echo "FAILED: 3DS companion, $name: $1 (light $l)"; fail=1; fi
+  if [ $good = 1 ]; then echo "ok: 3DS companion, $name: $1 (after $i s)"; else
+    echo "FAILED: 3DS companion, $name: $1 (button $l, page $t, strip $m)"; fail=1; fi
 }
-button() { wait_light "$1" "$2" 520 975 200 60 60; }                # COMPANION, on the game's screen
-page() { wait_light "$1" "$2" 40 40 1160 700 60; }                  # the companion's page
+button() { wait_for "$1" "$2" 0 5; }   # COMPANION, under the game's own touch screen
+page() { wait_for "$1" "$2" 60 100; }  # the companion's page, GAME SCREEN under it
 tap() { DISPLAY=:98 xdotool mousemove 620 1005 mousedown 1; sleep 0.2; DISPLAY=:98 xdotool mouseup 1; }
 
 start plain; button "button there" 60; tap; page "opens at a tap" 30
@@ -66,9 +71,9 @@ if [ -n "$J" ]; then
   kill -STOP $J; sleep 75; kill -CONT $J; sleep 3
   if [ "$(pgrep -f thor.HostKt | head -1)" = "$J" ]; then echo "ok: 3DS companion, plain: slept"; else echo "FAILED: 3DS companion, plain: sleep ended it"; fail=1; fi
   for k in 1 2 3 4 5 6 7; do pkill -9 -f thor.HostKt; sleep 7; done
-  button "back after dying seven times" 60
+  page "back after dying seven times" 75
 fi
 stop
-export BOTTOM_AFTER=9; start late; button "lower screen came up after the game" 90; stop
+export BOTTOM_AFTER=9; start late; button "lower screen came up after the game" 90; tap; page "opens at a tap" 30; stop
 for f in plain late; do [ $fail = 0 ] || { echo "--- $f.log"; grep -v "^\s*$" $f.log | head -150; }; done
 exit $fail

@@ -1,7 +1,7 @@
 name: companion
 on:
   workflow_dispatch:
-permissions: { contents: write }
+permissions: { contents: write, actions: read }
 jobs:
   try:
     runs-on: ubuntu-24.04-arm
@@ -9,9 +9,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update -q; sudo apt-get install -y -q xvfb x11-apps imagemagick xdotool libgl1-mesa-dri libgl1 libegl1 libfontconfig1 libsdl2-2.0-0
-          gh release download v1.7.2.4-thor.222858f -p '*.AppImage' -R "$GITHUB_REPOSITORY"
-          chmod +x *.AppImage
-          bash scripts/companion_test.sh ./PokeDaisy-aarch64.AppImage "$PWD/shots"
+          gh run download 51728454545 -n failed-build -R "$GITHUB_REPOSITORY" -D got
+          IMG=$(find got -name '*.AppImage'); chmod +x $IMG
+          bash scripts/companion_test.sh $IMG "$PWD/shots"
         env: { GH_TOKEN: "${{ github.token }}" }
       - if: always()
         run: |
