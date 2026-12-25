@@ -128,7 +128,11 @@ jobs:
         if: steps.appimage.outcome == 'success'
         # Scheduled: a failure here doesn't fail the run (Report, below, files the issue instead).
         continue-on-error: ${{ github.event_name == 'schedule' }}
-        run: kit/scripts/smoke_test.sh src dist/PokeDaisy-aarch64.AppImage
+        run: |
+          kit/scripts/smoke_test.sh src dist/PokeDaisy-aarch64.AppImage
+          # The 3DS companion on the lower screen, for real: shown, tapped, asleep, ended, and a lower screen that's late.
+          sudo apt-get install -y -q xvfb x11-apps imagemagick xdotool libgl1-mesa-dri libgl1 libsdl2-2.0-0 >/dev/null
+          kit/scripts/companion_test.sh dist/PokeDaisy-aarch64.AppImage
 
       - name: Publish
         id: publish

@@ -76,11 +76,18 @@ import org.jetbrains.skia.ImageInfo
 // ---- the link to the frontend ----------------------------------------------------------------------------------------
 
 object Link {
-    private val out = DataOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(java.io.FileDescriptor.out), 1 shl 16))
+    private val out = DataOutputStream(java.io.BufferedOutputStream(object : java.io.OutputStream() {
+        private val to = java.io.FileOutputStream(java.io.FileDescriptor.out)
+        override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+        override fun write(b: ByteArray, off: Int, len: Int) { busy = true; try { to.write(b, off, len) } finally { busy = false } }
+    }, 1 shl 16))
     private val ids = AtomicInteger(1)
     private val waiting = ConcurrentHashMap<Int, CompletableFuture<ByteArray?>>()
     val pointers = ConcurrentLinkedQueue<Triple<Int, Float, Float>>()
     @Volatile var quit = false
+    /** A write waits for the frontend, which reads between two frames of the game: its menu is open, or the game loads. */
+    @Volatile var busy = false
+        private set
     @Volatile var onX: () -> Unit = {}
     @Volatile var onStateLoaded: () -> Unit = {}
     @Volatile var onSlotDone: () -> Unit = {}
@@ -191,8 +198,17 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
     private fun now() = System.currentTimeMillis()
 
     fun start() {
-        Thread(::sampler, "sampler").apply { isDaemon = true }.start()
-        Thread(::scenes, "scenes").apply { isDaemon = true }.start()
+        for ((name, body) in listOf("sampler" to ::sampler, "scenes" to ::scenes)) Thread({
+            // One bad read (a menu loading, a state, a bag no one has seen before) ends that pass, not the companion.
+            var told = ""
+            while (!Link.quit) {
+                try { body() } catch (e: Throwable) {
+                    val what = e.toString() + e.stackTrace.firstOrNull()
+                    if (what != told) { told = what; log("$name failed: ${trace(e)}") }
+                    try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
+                }
+            }
+        }, name).apply { isDaemon = true }.start()
     }
 
     /** The game's addresses: the cart's own ([Gen6Reader.configFor]), or with an update installed where [findGame] found them. */
@@ -1152,7 +1168,12 @@ class FileStore(private val file: File) : com.pokedaisy.app.companion.Preference
                     else -> { put("t", "s"); put("v", v.toString()) }
                 }
             })
-            runCatching { file.parentFile?.mkdirs(); file.writeText(o.toString()) }
+            runCatching { // whole or not at all: the companion can be ended at any moment
+                file.parentFile?.mkdirs()
+                val next = File(file.path + ".new")
+                next.writeText(o.toString())
+                java.nio.file.Files.move(next.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            }
         }
     }
 }
@@ -1282,26 +1303,26 @@ class Stage(val session: Session, prefs: com.pokedaisy.app.Prefs, rom: File, tit
     fun close() = scene.close()
 }
 
-/** The render loop's heartbeat: a loop that stands still is written to the log with where it stands, and ended after ten
- * seconds, for the frontend to start the companion again (n3ds_host.c). */
+/** The render loop's heartbeat: a loop that stands still is written to the log with where it stands, and ended after a
+ * minute, for the frontend to start the companion again (n3ds_host.c). */
 class Heart(private val limitMs: Long, private val say: (String) -> Unit, private val end: () -> Unit) {
-    @Volatile private var at = System.currentTimeMillis()
-    fun beat() { at = System.currentTimeMillis() }
+    @Volatile private var beats = 0L
+    fun beat() { beats++ }
     init {
         Thread({
             var told = false
+            var seen = -1L
+            var still = 0L // counted in this thread's own half seconds: a Thor that slept, or a busy one, isn't a loop that hangs
             while (true) {
                 Thread.sleep(500)
-                val still = System.currentTimeMillis() - at
-                if (still < 3000) { told = false; continue }
+                if (beats != seen || Link.busy) { seen = beats; still = 0; told = false; continue }
+                still += 500
+                if (still < 5000) continue
                 if (!told) {
                     told = true
-                    // Every thread in the screens' code, three times: what stays the same is what it's in.
-                    for (i in 1..3) {
-                        for ((t, at) in Thread.getAllStackTraces()) if (t !== Thread.currentThread() && at.any { "compose" in it.className || "pokedaisy" in it.className || it.className.startsWith("thor.") })
-                            say("the companion stands still: ${t.name} ${t.state}: " + at.take(90).joinToString("\n    at "))
-                        Thread.sleep(150)
-                    }
+                    // Every thread in the screens' code: what it's in.
+                    for ((t, at) in Thread.getAllStackTraces()) if (t !== Thread.currentThread() && at.any { "compose" in it.className || "pokedaisy" in it.className || it.className.startsWith("thor.") })
+                        say("the companion stands still: ${t.name} ${t.state}: " + at.take(90).joinToString("\n    at "))
                 }
                 if (still > limitMs) end()
             }
@@ -1410,7 +1431,7 @@ fun main(args: Array<String>) {
     Link.onStateLoaded = { session.stateLoaded(); Main.post { stage.trackers.stateLoaded() } }
     session.start()
     val frames = Frames(args[2], w, h)
-    val heart = Heart(10000L, { Link.log(it) }, { Link.log("started again"); Runtime.getRuntime().halt(4) })
+    val heart = Heart(60000L, { Link.log(it) }, { Link.log("started again"); Runtime.getRuntime().halt(4) })
     var lastShowGame: Boolean? = null
     var failed = 0
     while (!Link.quit) {
@@ -1430,8 +1451,10 @@ fun main(args: Array<String>) {
                 Link.frame()
             }
         } } catch (e: Throwable) { // a page that fails doesn't take the bottom screen with it
-            Link.log("a page failed: ${trace(e)}")
-            if (++failed > 20) Runtime.getRuntime().halt(5)
+            if (failed < 5 || failed % 100 == 0) Link.log("a page failed ($failed): ${trace(e)}")
+            // Again and again: the game's screen, whose COMPANION button tries the companion anew. Never without either.
+            if (++failed % 5 == 0) runCatching { Main.ui { stage.showCompanion = false } }
+            Thread.sleep(minOf(2000L, 50L * failed))
             Link.pointers.clear()
             runCatching { Main.ui { stage.reopen() } }.onFailure { Runtime.getRuntime().halt(5) }
             lastShowGame = null
