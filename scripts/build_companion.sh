@@ -15,7 +15,9 @@ if ! grep -q 'Thor build: the 3DS companion host' "$UP/build.gradle.kts"; then
 
 // ---- Thor build: the 3DS companion host (pokedaisy-thor/companion3ds) ----
 val thorSrc = tasks.register<Sync>("thorSrc") {
-    from(app) { include("n3ds/Gen6*.kt", "n3ds/N3dsLayout.kt", "n3ds/N3dsCompanionData.kt", "n3ds/*IconTable.kt", "n3ds/SmTownMap.kt", "n3ds/N3dsParty.kt", "n3ds/N3dsBag.kt", "n3ds/N3dsWild.kt", "n3ds/N3dsRepelRefill.kt", "n3ds/N3dsBattleTaps.kt", "n3ds/N3dsPartyOrder.kt") }
+    from(app) { include("n3ds/Gen6*.kt", "n3ds/N3dsLayout.kt", "n3ds/N3dsCompanionData.kt", "n3ds/*IconTable.kt", "n3ds/SmTownMap.kt", "n3ds/N3dsParty.kt", "n3ds/N3dsBag.kt", "n3ds/N3dsWild.kt", "n3ds/N3dsRepelRefill.kt", "n3ds/N3dsBattleTaps.kt", "n3ds/N3dsPartyOrder.kt")
+        // (some of them are in the preview by itself since 1.7.3)
+        exclude(appIncludes) }
     into(layout.buildDirectory.dir("thorsrc"))
 }
 sourceSets["main"].kotlin.srcDir("$KIT/companion3ds/src")

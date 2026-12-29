@@ -31,11 +31,13 @@ if [ ! -f "$SDL_PREFIX/lib/libSDL2-2.0.so.0" ]; then
 fi
 
 # --- the three cores and the frontend ------------------------------------------------------------
+# Upstream builds with -Werror; what this compiler only guesses at (it depends on its version) doesn't stop a build.
+GUESSES="-Wno-error=restrict -Wno-error=format-truncation -Wno-error=stringop-truncation -Wno-error=stringop-overflow -Wno-error=maybe-uninitialized -Wno-error=array-bounds"
 build() { # target
   local dir; dir=$(project_of "$1")
   echo "== $1 (from ${dir#$SRC/})"
   cmake -S "$dir" -B "$WORK/$1" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_PREFIX_PATH="$SDL_PREFIX" -DCMAKE_DISABLE_FIND_PACKAGE_ZLIB=TRUE \
-    -DCMAKE_C_FLAGS="-DPD_THOR_BUILD=\\\"$VERSION\\\"" >/dev/null
+    -DCMAKE_C_FLAGS="-DPD_THOR_BUILD=\\\"$VERSION\\\" $GUESSES" >/dev/null
   cmake --build "$WORK/$1" --target "$1" -j"$JOBS"
 }
 build pokedaisy_gbc_libretro

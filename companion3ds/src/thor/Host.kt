@@ -621,7 +621,7 @@ class Session(val rom: File, val titleId: Long, private val appFiles: File) {
 
     private fun findBattleUi(config: Gen6Reader.Config): Int? {
         val t = now()
-        if (t - battleUiSearchedAt < 1000) return null
+        if (t - battleUiSearchedAt < 200) return null // as the app since 1.7.3: Y puts it somewhere new in nearly every battle
         battleUiSearchedAt = t
         val from = config.battleUi - Gen6Reader.BATTLE_UI_SEARCH
         val window = Link.readMemory(intArrayOf(from, 2 * Gen6Reader.BATTLE_UI_SEARCH)) ?: return null

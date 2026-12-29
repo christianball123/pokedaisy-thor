@@ -1,13 +1,13 @@
 diff --git a/linux/CMakeLists.txt b/linux/CMakeLists.txt
-index c1be76d..938dd6c 100644
+index 3e1c2e397..d2a354afa 100644
 --- a/linux/CMakeLists.txt
 +++ b/linux/CMakeLists.txt
-@@ -75,7 +75,10 @@ string(REGEX MATCH "\"[^\"]+\"" POCKET_VERSION "${POCKET_VERSION_LINE}")
+@@ -78,7 +78,10 @@ string(REGEX MATCH "\"[^\"]+\"" POCKET_VERSION "${POCKET_VERSION_LINE}")
  file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/../app/build.gradle.kts POCKET_BUILD_LINE REGEX "versionCode = [0-9]+")
  string(REGEX MATCH "[0-9]+" POCKET_BUILD "${POCKET_BUILD_LINE}")
- add_executable(pokedaisy-linux main.c battery.c library.c licenses.c test_runs.c bug_report.c cover_png.c side_bars.c rom_zip.c texture_pack.c shared_save.c status_bar.c web.c ra.c settings_file.c
--  discord.c pick.c screenscraper.c second_panel.c)
-+  discord.c pick.c screenscraper.c second_panel.c n3ds_game.c n3ds_host.c thor_panel.c)
+ add_executable(pokedaisy-linux main.c battery.c library.c system_theme.c support_ask.c update.c update_files.c licenses.c test_runs.c bug_report.c cover_png.c steam.c side_bars.c save_writer.c save_journal.c vault_files.c secret_file.c rom_zip.c texture_pack.c shared_save.c status_bar.c names_font_gen.c web.c ra.c settings_file.c
+-  discord.c open_file.c pick.c osk.c browse.c kit_files.c screenscraper.c second_panel.c)
++  discord.c open_file.c pick.c osk.c browse.c kit_files.c screenscraper.c second_panel.c n3ds_game.c n3ds_host.c thor_panel.c)
 +# The Thor build: PokeDaisy's own lower-panel lease under other names, thor_panel.c's second_panel_* in front of it.
 +set_source_files_properties(second_panel.c PROPERTIES COMPILE_DEFINITIONS
 +  "second_panel_offered=lease_panel_offered;second_panel_open=lease_panel_open;second_panel_poll=lease_panel_poll;second_panel_show=lease_panel_show;second_panel_touch=lease_panel_touch;second_panel_close=lease_panel_close")
@@ -15,10 +15,10 @@ index c1be76d..938dd6c 100644
    include(CheckIncludeFile)
    check_include_file(drm/drm_mode.h HAVE_DRM_HEADERS) # the kernel's
 diff --git a/linux/main.c b/linux/main.c
-index 278f8e5..18800d4 100644
+index d018c3294..8e088395b 100644
 --- a/linux/main.c
 +++ b/linux/main.c
-@@ -111,6 +111,8 @@ static bool open_url(const char *url) {
+@@ -127,6 +127,8 @@ static bool open_url(const char *url) {
  #include "pick.h"
  #include "rom_zip.h"
  #include "second_panel.h"
@@ -27,7 +27,7 @@ index 278f8e5..18800d4 100644
  #include "texture_pack.h"
  #include "zlib.h" // crc32: the GBA core names a ROM's cheat file by it
  #include "shared_save.h"
-@@ -186,6 +188,21 @@ static void second_size(int *w, int *h);
+@@ -209,6 +211,21 @@ static void second_size(int *w, int *h);
  static int second_bar(int oh);
  static bool secForced = true; // the second window has to be drawn again (opened, uncovered, a new size)
  static const char *shot2Path;   // --shot2 PATH: optional screenshot of the second screen
@@ -49,38 +49,35 @@ index 278f8e5..18800d4 100644
  static SDL_AudioDeviceID audio;
  static volatile sig_atomic_t running = 1;
  static int appError;
-@@ -1477,6 +1494,7 @@ static struct {
+@@ -1576,7 +1593,8 @@ static const char *key_name(int k) {
+ #ifdef POCKET_STATIC_DS_DSPERATE
+ #define DS_CORE_KEY "switch_ds_core"
+ #else
+-#define DS_CORE_KEY "ds_core"
++// The Thor's own key: its builds before melonDS came wrote ds_core=dsperate with no choice made.
++#define DS_CORE_KEY "ds_core_thor"
+ #endif
+ static struct {
+   int ffSpeed; // 0 = MAX (as many frames as fit), else 2..8
+@@ -1621,7 +1639,7 @@ static struct {
+   .modifier = -1, // no modifier: FAST FORWARD is R2 alone (an old SELECT default moves once, host_load)
+   .gcAspect = true, // 16:9, the manual's default (a 4:3 picked in host.ini stays)
+   .gcScale = 2,
+-#if defined(POCKET_STATIC_DS_DSPERATE) || (defined(__linux__) && defined(__x86_64__) && !defined(POCKET_STATIC_CORES))
++#if 1 // the Thor: melonDS, every DS feature (DS CORE picks DSPERATE)
+   .dsMelon = true, // the linked-in cores' default, and a new PC setup's (host_load keeps an older one on DSperate)
+ #endif
    .volume = 100,
-   .resume = true,
-   .tips = true,
-+  .dsMelon = true, // the Thor: melonDS, every DS feature (DS CORE picks DSPERATE)
- #ifdef PD_SWITCH
-   // devkitPro's SDL maps the Joy-Con by position: SDL's A is the bottom button, which the Switch labels B. Swapped, the
-   // button printed A is the game's A (the setting still turns it back).
-@@ -1645,9 +1663,11 @@ static void host_load(void) {
-       hostSet.singleScreen = v != 0, hostSet.singlePicked = true;
-     if (sscanf(line, "swap_screens=%d", &v) == 1)
-       hostSet.swapScreens = v != 0;
--    if (!strcmp(line, "ds_core=melon"))
-+    // The Thor's: melonDS (every DS feature) unless the player picked DSPERATE in DS CORE. Its own key: the builds
-+    // before melonDS came wrote ds_core=dsperate with no choice made.
-+    if (!strcmp(line, "ds_core_thor=melon"))
-       hostSet.dsMelon = true;
--    else if (!strcmp(line, "ds_core=dsperate"))
-+    else if (!strcmp(line, "ds_core_thor=dsperate"))
-       hostSet.dsMelon = false;
-     if (sscanf(line, "hk_modifier_set=%d", &v) == 1)
-       modifierChosen = v != 0;
-@@ -1732,7 +1752,7 @@ static void host_save(void) {
-   if (hostSet.winPlaced)
-     fprintf(f, "window_pos=%d,%d\n", hostSet.winX, hostSet.winY);
-   fprintf(f, "maximized=%d\n", hostSet.maximized);
--  fprintf(f, "ds_core=%s\n", hostSet.dsMelon ? "melon" : "dsperate");
-+  fprintf(f, "ds_core_thor=%s\n", hostSet.dsMelon ? "melon" : "dsperate");
-   fprintf(f, "discord=%d\n", hostSet.discord ? 1 : 0);
-   fprintf(f, "ui_size=%d\n", hostSet.uiSize);
-   fprintf(f, "resume=%d\ntips=%d\ntip_next=%d\ngame_speed=%d\n", hostSet.resume ? 1 : 0, hostSet.tips ? 1 : 0, hostSet.tipNext, hostSet.gameSpeed);
-@@ -1942,7 +1962,7 @@ static unsigned hotkeys_held(const int *hotkeys, unsigned modifier, unsigned *la
+@@ -1755,7 +1773,7 @@ static void host_load(void) {
+   char line[PATH_MAX];
+   int v;
+   bool modifierSaved = false, modifierChosen = false, ctlSaved = false;
+-#ifndef POCKET_STATIC_DS_DSPERATE
++#if 0 // the Thor's builds had melonDS from the start of DS_CORE_KEY
+   // A setup from before the x86_64 package had melonDS played on DSperate: it stays there until DS CORE says otherwise,
+   // since neither core reads the other's save states.
+   if (f)
+@@ -2155,7 +2173,7 @@ static unsigned hotkeys_held(const int *hotkeys, unsigned modifier, unsigned *la
    for (int i = 0; i < HK_ACTIONS; i++) {
      int k = hotkeys[i];
      // REWIND's button is the game's while REWIND is off (L2 to start with: the core's own buttons may be on it).
@@ -89,7 +86,7 @@ index 278f8e5..18800d4 100644
        continue;
      unsigned bit = 1u << k;
      if (bit == modifier)
-@@ -2687,9 +2707,13 @@ static bool optionsChanged;
+@@ -2915,9 +2933,13 @@ static bool optionsChanged;
  static bool coreIsDolphin; // the GameCube / Wii core, loaded for an .iso / .ciso / .rvz
  static bool coreIsN3ds;    // the 3DS core (Azahar's, with our companion): its saves in its folder
  static char coreSaid[160]; // the 3DS core's last message (SET_MESSAGE): why a game didn't load, shown in its place
@@ -104,7 +101,7 @@ index 278f8e5..18800d4 100644
  static bool gcGameIsXD;    // the USA XD disc, which has its own 16:9 code; the hack stretches its map transitions
  static bool gcActiveAspect; // the aspect the core was loaded with: XD's own code cannot be undone mid-game
  
-@@ -2786,6 +2810,24 @@ static const char *gc_efb_scale(void) {
+@@ -3014,6 +3036,24 @@ static const char *gc_efb_scale(void) {
    return scale;
  }
  static const char *option_value(const char *key, const char *value) {
@@ -127,9 +124,9 @@ index 278f8e5..18800d4 100644
 +      return n3dsTextures ? "enabled" : "disabled";
 +  }
    if (linkPlayers >= 2 && key) {
-     // LINK PLAY's pair file: both screens, and each player's save in armGBA/Player N.
+     // LINK PLAY's pair file: every screen, and each player's save in armGBA/Player N.
      if (!strcmp(key, "armgba_link_screens"))
-@@ -3012,7 +3054,7 @@ static bool hw_render_request(void *data) {
+@@ -3241,7 +3281,7 @@ static bool hw_render_request(void *data) {
    if (coreIsN3ds && n3dsVulkan && cb && cb->context_type == RETRO_HW_CONTEXT_VULKAN)
      return hwvk_set_render(cb, core_dir());
  #endif
@@ -138,7 +135,7 @@ index 278f8e5..18800d4 100644
      return false;
    if (cb->context_type != RETRO_HW_CONTEXT_OPENGL_CORE && cb->context_type != RETRO_HW_CONTEXT_OPENGL)
      return false;
-@@ -3037,6 +3079,10 @@ static bool hw_render_request(void *data) {
+@@ -3266,6 +3306,10 @@ static bool hw_render_request(void *data) {
    return true;
  }
  // The core's frame in its framebuffer, read back and flipped into the host's texture (GL reads bottom-up).
@@ -149,7 +146,7 @@ index 278f8e5..18800d4 100644
  static void hw_frame(int w, int h) {
    if (!glContext || !glFbo || w <= 0 || h <= 0 || !frameTexture)
      return;
-@@ -3063,8 +3109,160 @@ static void hw_frame(int w, int h) {
+@@ -3292,8 +3336,160 @@ static void hw_frame(int w, int h) {
    pgReadPixels(0, 0, w, h, PG_RGBA, PG_UNSIGNED_BYTE, glPixels);
    for (int y = 0; y < h; y++)
      memcpy(glFlipped + (size_t)y * w * 4, glPixels + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
@@ -312,7 +309,7 @@ index 278f8e5..18800d4 100644
  }
  static void hw_resize(int w, int h) {
    if (!hwOn || !glContext || w <= 0 || h <= 0)
-@@ -3097,6 +3295,7 @@ static void hw_close(void) {
+@@ -3326,6 +3522,7 @@ static void hw_close(void) {
    memset(&hwRender, 0, sizeof hwRender);
  }
  #else
@@ -320,7 +317,7 @@ index 278f8e5..18800d4 100644
  static void hw_resize(int w, int h) { (void)w; (void)h; }
  static void hw_close(void) { hwOn = false; }
  #endif
-@@ -3146,6 +3345,15 @@ static void core_log(enum retro_log_level level, const char *fmt, ...) {
+@@ -3375,6 +3572,15 @@ static void core_log(enum retro_log_level level, const char *fmt, ...) {
    vfprintf(stderr, fmt, ap);
    va_end(ap);
  }
@@ -336,7 +333,7 @@ index 278f8e5..18800d4 100644
  static void frame_texture(void) {
    int w = (int)av.geometry.max_width, h = (int)av.geometry.max_height;
    if (frameTexture && w <= textureW && h <= textureH && pixelFormat == textureFormat && textureHw == hwOn)
-@@ -3265,7 +3473,7 @@ static bool environment(unsigned cmd, void *data) {
+@@ -3497,7 +3703,7 @@ static bool environment(unsigned cmd, void *data) {
    }
    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
      // Only the GameCube / Wii core draws in hardware; the others fill a software frame every frame.
@@ -345,7 +342,7 @@ index 278f8e5..18800d4 100644
        return false;
      *(enum retro_hw_context_type *)data = RETRO_HW_CONTEXT_OPENGL_CORE;
      return true;
-@@ -3273,7 +3481,14 @@ static bool environment(unsigned cmd, void *data) {
+@@ -3505,7 +3711,14 @@ static bool environment(unsigned cmd, void *data) {
    case RETRO_ENVIRONMENT_SET_HW_RENDER:
      return hw_render_request(data);
    case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT:
@@ -361,7 +358,7 @@ index 278f8e5..18800d4 100644
  #endif
  #ifdef POCKET_VULKAN
    case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
-@@ -3304,12 +3519,14 @@ static bool environment(unsigned cmd, void *data) {
+@@ -3536,12 +3749,14 @@ static bool environment(unsigned cmd, void *data) {
      // A geometry change keeps the aspect the core announced: Dolphin's widescreen hack's wider picture is reported in
      // the AV info, not in this frame shape (reading it here turned 16:9 back into the 4:3 frame's bars).
      av.geometry = *(const struct retro_game_geometry *)data;
@@ -376,7 +373,7 @@ index 278f8e5..18800d4 100644
      coreAspect = coreIsDolphin ? gc_aspect_value() : av.geometry.aspect_ratio;
      if (av.timing.sample_rate > 0)
        srcRate = av.timing.sample_rate; // the audio resampler follows the core's new rate
-@@ -3772,6 +3989,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
+@@ -4099,6 +4314,10 @@ static void video_refresh(const void *data, unsigned w, unsigned h, size_t pitch
  #endif
        frameW = (int)w;
        frameH = (int)h;
@@ -387,7 +384,7 @@ index 278f8e5..18800d4 100644
        return;
      }
    }
-@@ -3811,6 +4032,10 @@ static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch)
+@@ -4139,6 +4358,10 @@ static void frame_upload(const void *data, unsigned w, unsigned h, size_t pitch)
  /* The width the core's picture should take at the frame's height. Dolphin's widescreen hack renders 16:9 into its 4:3
   * framebuffer and reports that aspect, so the picture is stretched to it rather than shown in bars. */
  static double frame_pic_width(void) {
@@ -398,7 +395,7 @@ index 278f8e5..18800d4 100644
    if (hwOn && coreAspect > 0.1)
      return frameH * coreAspect;
    return frameW;
-@@ -4948,7 +5173,24 @@ static unsigned gameKeys; // this frame's joypad, in RETRO_DEVICE_ID_JOYPAD bits
+@@ -5385,7 +5608,24 @@ static unsigned gameKeys; // this frame's joypad, in RETRO_DEVICE_ID_JOYPAD bits
  static void input_poll(void) {}
  /* The sticks, for the cores that want analog (Dolphin's GameCube pad): the controller's own, or the D-pad's direction
   * when only a keyboard is there, so the arrows walk too. */
@@ -423,7 +420,16 @@ index 278f8e5..18800d4 100644
    bool left = index == RETRO_DEVICE_INDEX_ANALOG_LEFT;
    bool right = index == RETRO_DEVICE_INDEX_ANALOG_RIGHT;
    if ((!left && !right) || (id != RETRO_DEVICE_ID_ANALOG_X && id != RETRO_DEVICE_ID_ANALOG_Y))
-@@ -5207,7 +5449,8 @@ static void pacing_vsync(bool on) {
+@@ -5478,7 +5718,7 @@ static int16_t input_state(unsigned port, unsigned device, unsigned index, unsig
+ /* What the open game gets of [held]: in a 3DS game the stick is the Circle Pad alone (analog_state). */
+ static unsigned game_held(void) {
+   static const struct pd_stick_dir dirs[] = {{UP, SUP}, {DOWN, SDOWN}, {LEFT, SLEFT}, {RIGHT, SRIGHT}};
+-  return coreIsN3ds ? pd_stick_apart(held, padHeld, dirs, 4) : held;
++  return coreIsN3ds || coreIs3ds ? pd_stick_apart(held, padHeld, dirs, 4) : held;
+ }
+ static unsigned joypad(unsigned keys) {
+   static const struct {
+@@ -5650,7 +5890,8 @@ static void pacing_vsync(bool on) {
  }
  static void pacing_start(double gameHz) {
    SDL_DisplayMode mode = {0};
@@ -433,7 +439,7 @@ index 278f8e5..18800d4 100644
    pacing_vsync(true); // as created, so the check below reads what the renderer can do
    SDL_Renderer *r = physRen[0] ? physRen[0] : renderer;
    SDL_RendererInfo info;
-@@ -5361,6 +5604,8 @@ static bool state_file(const char *ss, bool save) {
+@@ -5825,6 +6066,8 @@ static bool state_file(const char *ss, bool save) {
              (double)(SDL_GetPerformanceCounter() - t0) / f, (double)(t1 - t0) / f, ok ? "" : ", failed");
    }
    if (ok) {
@@ -442,7 +448,7 @@ index 278f8e5..18800d4 100644
      rewind_clear(); // its differences lead back from another history
  #ifdef PD_RETROACHIEVEMENTS
      pd_ra_load_progress(ss);
-@@ -5619,6 +5864,9 @@ static const char *core_for(const char *path) {
+@@ -6141,6 +6384,9 @@ static const char *core_for(const char *path) {
        return DS_CORE_MELON;
      return "pokedaisy_ds_libretro" PD_CORE_EXT;
    }
@@ -452,7 +458,7 @@ index 278f8e5..18800d4 100644
  #ifdef POCKET_PC_GAMES
    // A PC fan game (Pokemon Essentials on RPG Maker XP): its Game.ini / mkxp.json, or the game folder zipped as .mkxpz.
    const char *base = strrchr(path, '/');
-@@ -5689,8 +5937,26 @@ static bool pokemon_rom(const char *path, const char *name) {
+@@ -6211,8 +6457,26 @@ static bool pokemon_rom(const char *path, const char *name) {
          return true;
      return false;
    }
@@ -481,7 +487,7 @@ index 278f8e5..18800d4 100644
    if (!strcasecmp(ext, ".iso") || !strcasecmp(ext, ".gcm")) {
      // A GameCube disc: the DVD magic, then XD's / Colosseum's game code at the header's start. The compressed forms
      // (.ciso, .rvz, .gcz, ...) hold no readable header here: they are listed when their name says Pokemon.
-@@ -5872,6 +6138,46 @@ static int cloud_ask(struct pd_menu *q) {
+@@ -6473,6 +6737,46 @@ static int cloud_ask(struct pd_menu *q) {
    }
  }
  #endif
@@ -528,7 +534,7 @@ index 278f8e5..18800d4 100644
  static bool shot_tick(int frame) {
    for (const char *t = getenv("POCKET_SHOTS"); t && *t; t = strchr(t, ',') ? strchr(t, ',') + 1 : NULL)
      if (atoi(t) == frame)
-@@ -5987,6 +6293,17 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6613,6 +6917,17 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
  #endif
    if (coreIsN3ds)
      fprintf(stderr, "3DS: %s\n", n3dsVulkan ? "Vulkan" : "software drawing");
@@ -546,7 +552,7 @@ index 278f8e5..18800d4 100644
    gc_detect_game(path);
    gcActiveAspect = hostSet.gcAspect;
    struct retro_system_info system = {0};
-@@ -6050,6 +6367,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6676,6 +6991,22 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      }
      pd_save_path(savesDir, path, sav, sizeof sav);
      snprintf(backups, sizeof backups, "%s/pokedaisy-backups", savesDir);
@@ -569,12 +575,12 @@ index 278f8e5..18800d4 100644
    }
    char ownSave[PATH_MAX * 2], shared[PATH_MAX * 2];
    int share = saveFile || exists(sav) ? 0 : shared_save_path(romPath, name, shared, sizeof shared);
-@@ -6122,14 +6455,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6748,14 +7079,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      return;
    }
  #endif
--  if (coreIsN3ds && !n3ds_saves_backup(savesDir, backups)) {
-+  if ((coreIsN3ds || coreIs3ds) && !n3ds_saves_backup(savesDir, backups)) {
+-  if (coreIsN3ds && !backup_whole(n3ds_saves_backup, backups, fromList)) {
++  if ((coreIsN3ds || coreIs3ds) && !backup_whole(n3ds_saves_backup, backups, fromList)) {
      free(rom);
      dlclose(core.dl);
      appError = 1;
@@ -586,7 +592,7 @@ index 278f8e5..18800d4 100644
      free(rom);
      dlclose(core.dl);
      appError = 1;
-@@ -6147,7 +6480,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6773,7 +7104,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    // A newer save from another device comes down first (backed up before), or the player picks between two.
    cloudOverList = fromList;
    static const struct cloud_host_ui cloudUi = {cloud_step, cloud_ask};
@@ -595,7 +601,16 @@ index 278f8e5..18800d4 100644
      free(rom);
      dlclose(core.dl);
      held = pressed = 0;
-@@ -6208,7 +6541,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6824,7 +7155,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+   coreCheats = coreCheatsSaid = coreShinyOdds = coreSceneSpeeds = speedChipOn = false; // the new game's core says its own (during load_game)
+   coreSceneSpeed = -1;
+   sideBarsMode = PD_SIDE_BARS_DEFAULT; // the new game's core says its own (a core that never does: black)
+-  if (fromList && (coreIsN3ds || coreIsDolphin || dsGame)) // these take a few seconds
++  if (fromList && (coreIsN3ds || coreIs3ds || coreIsDolphin || dsGame)) // these take a few seconds
+     lib_busy("Opening the game...");
+   slotIn = slotClosing = false;
+   slotSram = NULL;
+@@ -6841,7 +7172,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      hwgl_stop();
  #endif
      dlclose(core.dl);
@@ -604,7 +619,7 @@ index 278f8e5..18800d4 100644
      coreIsN3ds = false;
      free(rom);
      appError = 1;
-@@ -6238,12 +6571,28 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6871,12 +7202,28 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
  #endif
  #if PD_HW_RENDER
    if (hwOn && hwRender.context_reset) {
@@ -633,7 +648,16 @@ index 278f8e5..18800d4 100644
  #ifdef POCKET_PC_GAMES
    if (hwgl_active()) {
      if (!hwgl_start(av.geometry.max_width, av.geometry.max_height)) {
-@@ -6328,9 +6677,9 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -6941,7 +7288,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+       snprintf(sav, sizeof sav, "%s", ownSave);
+     }
+     unsigned char *d = !sharedSave ? read_file(sav, &fn, 64u << 20) : NULL;
+-    saveUnread = !n && d && fn && !pairFile && !coreIsDolphin && !coreIsN3ds;
++    saveUnread = !n && d && fn && !pairFile && !coreIsDolphin && !coreIsN3ds && !coreIs3ds;
+     if (saveUnread) // DSperate, a cart it doesn't list, and a save no chip is the size of
+       notice("This core can't read this save: nothing will be saved");
+     if (n && d)
+@@ -6966,9 +7313,9 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    rewindTick = 0;
    // A PC game's state is 512 MB and a 3DS game's tens of MB: a step back every few frames can't be kept.
  #ifdef POCKET_PC_GAMES
@@ -644,8 +668,8 @@ index 278f8e5..18800d4 100644
 +  const bool noRewind = coreIsN3ds || coreIs3ds;
  #endif
    bool menuOpen = false, leave = false;
-   struct pd_menu menu = {0}, hkMenu = {0};
-@@ -6550,6 +6899,40 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+   bool openAsking = false, openMenuWas = false; // LEAVE THE GAME? is for a file just opened (openAsked)
+@@ -7207,6 +7554,40 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      } else
        pulseLeft = 0;
      hotkeyMask |= latched | menuConsumed;
@@ -686,7 +710,7 @@ index 278f8e5..18800d4 100644
      if (stateAsked)
        hkFired |= 1u << (stateAsked == 1 ? HK_SAVE : HK_LOAD);
      stateAsked = 0;
-@@ -6557,7 +6940,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -7214,7 +7595,14 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
        notice(state_save(ss));
      if (hkFired & (1u << HK_LOAD))
        notice(state_load(ss));
@@ -702,7 +726,7 @@ index 278f8e5..18800d4 100644
        notice("REWIND is off: turn it on in the menu");
      // The host menu's mouse: a click picks the row under it, the wheel moves the cursor. A press and release may come
      // in one frame (a tap): the menu's touch state keeps the row between them.
-@@ -7116,6 +7506,8 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -7815,6 +8203,8 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      if (pointerPulse > 0)
        pointerPulse--;
      secPtrDown = secPtrHeld || secPtrPulse > 0;
@@ -711,16 +735,16 @@ index 278f8e5..18800d4 100644
      if (secPtrPulse > 0)
        secPtrPulse--;
  #ifdef POCKET_PC_GAMES
-@@ -7137,6 +7529,8 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -7836,6 +8226,8 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
  #endif
-       gameKeys = joypad((held & ~hotkeyMask & ~((1u << MENU) | (1u << FFKEY) | (1u << RWKEY))) | modifierPulse) |
+       gameKeys = joypad((game_held() & ~hotkeyMask & ~((1u << MENU) | (1u << FFKEY) | (1u << RWKEY))) | modifierPulse) |
                   (web_running() ? web_game_buttons() : 0);
 +    if (coreIs3ds)
 +      n3ds_host_keys((gameKeys >> RETRO_DEVICE_ID_JOYPAD_X) & 1);
      // The core's memory only exists once its emulation thread has started, so switch XD's code on at the first frame
      // that can take it (the local game INI holds it; retro_cheat_set finds it by its lines). Once a game: gcCheatApplied
      // starts false in each run_game (a static kept it set, and the next XD opened without its code).
-@@ -7153,7 +7547,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -7852,7 +8244,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
      if (rewinding) {
        muted = true;
        if (rewind_pop())
@@ -729,7 +753,7 @@ index 278f8e5..18800d4 100644
        else
          rewinding = false;
  #ifdef PD_RETROACHIEVEMENTS
-@@ -7172,7 +7566,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -7871,7 +8263,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
        }
  #endif
        for (int i = 0; i < runs && running; i++) {
@@ -738,7 +762,7 @@ index 278f8e5..18800d4 100644
  #ifdef PD_RETROACHIEVEMENTS
          pd_ra_frame(raCheats); // idle while a cheat is loaded: no unlocks with one in
  #endif
-@@ -7348,6 +7742,12 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -8056,6 +8448,12 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    pd_ra_game_stop();
  #endif
    web_clear_frame(); // no companion of this game's stays on the page after it closes
@@ -749,9 +773,9 @@ index 278f8e5..18800d4 100644
 +  if (coreIs3ds)
 +    hw_close();
    memset(&secMsg, 0, sizeof secMsg);
+   memset(&secFrame, 0, sizeof secFrame);
    secPixelsW = secPixelsH = 0;
-   secPixelsDirty = false;
-@@ -7367,7 +7767,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
+@@ -8079,7 +8477,7 @@ static void run_game(const char *path, int maxFrames, const char *shot, bool fro
    // pair file's saves itself as it closes): resume_matches_save.
    if (resumeSaved)
      resume_stamp_write(resumeState, sav, pairFile ? path : NULL);
@@ -760,29 +784,29 @@ index 278f8e5..18800d4 100644
    coreIsN3ds = false;
    coreIsDs = false;
    free(rom);
-@@ -8570,6 +8970,7 @@ static void library_present(struct pd_menu *page) {
-   SDL_RenderClear(renderer);
-   pd_canvas_init(&overlay, w, h, overlayPx);
-   library_draw(&overlay);
-+  overlay_notice(); // e.g. the Thor build's "Updated to ..." at start
-   if (page) {
-     // The list dimmed behind it, as the game list's own windows dim it.
-     pd_unclip(&overlay); // the list's own drawing may have left a clip: the dim covers the whole picture
-@@ -8723,6 +9124,10 @@ static void exe_dir(const char *argv0) {
-   snprintf(exeDir, sizeof exeDir, "%s", p);
+@@ -9475,6 +9873,7 @@ static void library_present(struct pd_menu *page) {
+   static int drawnW, drawnH; // the list's picture in the canvas, which a job's bar is drawn over
+   if (!libraryFrozen) {
+     library_draw(&overlay);
++    overlay_notice(); // e.g. the Thor build's "Updated to ..." at start
+     drawnW = page ? 0 : w * fine, drawnH = h * fine;
+   } else if (drawnW != w * fine || drawnH != h * fine)
+     pd_fill(&overlay, 0, 0, w, h, PD_LIST_FILL), drawnW = 0;
+@@ -9659,6 +10058,10 @@ static void path_whole(char *out, size_t size, const char *path) {
+ #endif
  }
  int main(int argc, char **argv) {
 +  if (argc == 3 && !strcmp(argv[1], "--bottom-helper")) { // the Thor build's lower-screen helper (thor_panel.c)
 +    extern int thor_bottom_helper(const char *path);
 +    return thor_bottom_helper(argv[2]);
 +  }
+   pd_font_names_set(pd_names_font, pd_names_font_count);
  #ifdef PD_UWP
    /* A packaged app has no console and can write nothing beside its exe: DATA (roms, saves, states, host.ini) lives in
-    * the app's local folder, and stderr, where the host says what it is doing, goes to a file there. The cores stay in
-@@ -8946,6 +9351,20 @@ int main(int argc, char **argv) {
-   if (!SDL_GetRendererInfo(renderer, &rendererInfo))
+@@ -9911,6 +10314,20 @@ int main(int argc, char **argv) {
      fprintf(stderr, "Video backend: %s\n", rendererInfo.name);
    dual_apply();
+   upright_apply();
 +  fprintf(stderr, "PokeDaisy build %s\n", PD_THOR_BUILD);
 +  // The Thor AppImage updates itself before it starts (AppRun): what happened is shown for a few seconds.
 +  const char *upd = getenv("POKEDAISY_UPDATED"), *updFail = getenv("POKEDAISY_UPDATE_FAILED");
@@ -802,7 +826,7 @@ index 278f8e5..18800d4 100644
    SDL_ShowCursor(SDL_ENABLE);
 diff --git a/linux/n3ds_game.c b/linux/n3ds_game.c
 new file mode 100644
-index 0000000..6020afa
+index 000000000..6020afa15
 --- /dev/null
 +++ b/linux/n3ds_game.c
 @@ -0,0 +1,259 @@
@@ -1067,7 +1091,7 @@ index 0000000..6020afa
 +}
 diff --git a/linux/n3ds_game.h b/linux/n3ds_game.h
 new file mode 100644
-index 0000000..4717759
+index 000000000..4717759da
 --- /dev/null
 +++ b/linux/n3ds_game.h
 @@ -0,0 +1,31 @@
@@ -1104,7 +1128,7 @@ index 0000000..4717759
 +#endif
 diff --git a/linux/n3ds_host.c b/linux/n3ds_host.c
 new file mode 100644
-index 0000000..38cdf09
+index 000000000..38cdf09ea
 --- /dev/null
 +++ b/linux/n3ds_host.c
 @@ -0,0 +1,485 @@
@@ -1595,7 +1619,7 @@ index 0000000..38cdf09
 +}
 diff --git a/linux/n3ds_host.h b/linux/n3ds_host.h
 new file mode 100644
-index 0000000..67c7123
+index 000000000..67c7123f7
 --- /dev/null
 +++ b/linux/n3ds_host.h
 @@ -0,0 +1,42 @@
@@ -1643,7 +1667,7 @@ index 0000000..67c7123
 +#endif
 diff --git a/linux/thor_panel.c b/linux/thor_panel.c
 new file mode 100644
-index 0000000..f0f282f
+index 000000000..f0f282f98
 --- /dev/null
 +++ b/linux/thor_panel.c
 @@ -0,0 +1,797 @@
